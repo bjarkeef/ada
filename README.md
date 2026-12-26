@@ -4,7 +4,7 @@ A calm mail client for people who work for themselves, on Mac and Windows. This 
 
 **Works now:** sign in with Google, your inbox with older mail as you scroll, search in the whole mailbox, files and pictures that come with a mail, archive, stars, labels, putting mail off until later, undo, sorting new mail into what needs you and what does not, dark and light, and updates that arrive by themselves. Saved mail opens without a network.
 
-**Not yet:** writing and sending, and everything else the assistant will do. Mail is only sent to an AI if you switch sorting on.
+**Not yet:** writing and sending, and everything else the assistant will do. An AI only reads your mail if you switch sorting on.
 
 ## Connect Gmail
 
@@ -20,7 +20,12 @@ If you connected before version 0.4.0, turn on the [Google Drive API](https://co
 
 ## Sorting
 
-Switch on **Sort new mail** in Settings and add a [Claude key](https://platform.claude.com/settings/keys). It is billed by Anthropic, apart from any subscription. Ada then puts what needs you in Today, with one line about each mail, and the rest in groups you can archive at once. If a mail is sorted wrongly, search for **Move to Needs you** or **Move out of Needs you** with Ctrl K.
+Switch on **Sort new mail** in Settings and choose what does it:
+
+- **Claude**, with a [Claude key](https://platform.claude.com/settings/keys). It is billed by Anthropic, apart from any subscription.
+- **Ollama**, on your own computer. Install [Ollama](https://ollama.com/download), fetch a model and pick it in Settings. A good first one is `ollama pull gemma4:e4b`, or `gemma4:12b` for a graphics card with 16 GB. On an RTX 5080 they sorted 61 and 60 of 64 invented mails in English and Danish right, in less than half a second each. `gemma4:e4b` put one mail that needed an answer among those that need nothing, and `gemma4:12b` none. Your own mail will differ, so look through the groups before you archive them. Ada leaves out models that run on Ollama's servers.
+
+Your computers share this choice, but each has its own key or model. One that has neither leaves the sorting to the others. Ada puts what needs you in Today, with one line about each mail, and the rest in groups you can archive at once. If a mail is sorted wrongly, search for **Move to Needs you** or **Move out of Needs you** with Ctrl K.
 
 ## Shortcuts
 
@@ -45,7 +50,8 @@ Switch on **Sort new mail** in Settings and add a [Claude key](https://platform.
 - Mail is saved in `mail.db` in the app's own folder. The file is not encrypted by Ada, so turn on FileVault or BitLocker.
 - The Google sign-in and the key's secret are kept in Keychain or Windows Credential Manager.
 - A search goes to Gmail and to the mail saved on your computer, nowhere else.
-- While sorting is on, each new mail in your inbox from the last seven days goes to Anthropic: who it is from and to, the subject, the names of attached files, whether you wrote in the conversation before, and the first 6,000 characters of the newest message. Never the files themselves. With Opus 5.6, Anthropic [keeps it for 30 days](https://platform.claude.com/docs/en/build-with-claude/data-retention). Your Claude key stays in this computer's password store.
+- While sorting with Ollama is on, new mail is read by the model on your computer and goes nowhere else. Ada never turns to Claude instead.
+- While sorting with Claude is on, each new mail in your inbox from the last seven days goes to Anthropic: who it is from and to, the subject, the names of attached files, whether you wrote in the conversation before, and the first 6,000 characters of the newest message. Never the files themselves. With Opus 5.6, Anthropic [keeps it for 30 days](https://platform.claude.com/docs/en/build-with-claude/data-retention). Your Claude key stays in this computer's password store.
 - Later dates, how mail was sorted (with its one line) and the sorting settings are kept in a hidden file in your Google Drive, which only Ada can see. To delete it, open Drive's settings, then **Manage apps**. Ada cannot see your other files.
 - Files stay in Gmail until you open or save one. Then it is put in Downloads, where it stays after you sign out. Ada opens documents, pictures, sound and film. Everything else, such as programs and web pages, it only saves.
 - Images from the web stay off until you ask for them. Pictures sent inside the mail show at once.
@@ -92,7 +98,7 @@ Development builds never look for updates, unless `ADA_UPDATES` holds the addres
 
 - Mail that is put off leaves the inbox and gets the Gmail label **Ada/Later**, so it is easy to find without Ada. When its time comes, an Ada that is running puts it back at the top. A new reply brings it back early.
 - The dates cannot live in Gmail, so they are in `ada.json` in the app's hidden Drive folder. Each entry has a time, and the newest wins. Entries are dropped after 90 days, unless the mail is still put off.
-- The stand-in for Google also stands in for Drive and for sorting. Any key works there except `wrong`.
+- The stand-in for Google also stands in for Drive and for sorting. Any key works there except `wrong`. It plays Ollama too, or a computer where Ollama does not answer with `NO_OLLAMA=1`.
 
 ## Licence
 

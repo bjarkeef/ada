@@ -6,6 +6,7 @@ use crate::{
     files,
     google::{self, Client, Google, InInbox, Session},
     mail::{self, GmailThread, Thread},
+    ollama::{LocalModel, Ollama, Ready},
     secrets::Secrets,
     store::{self, Conversation, LATER, Label, Note, Row, Rows, Store},
 };
@@ -60,6 +61,7 @@ pub struct Account {
     searching: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     opening: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     ai: Ai,
+    ollama: Ollama,
     /// Held by the one that sorts.
     sorting: Mutex<()>,
     /// Why the last try to sort, or to match with the other computers, went wrong.
@@ -81,6 +83,11 @@ pub struct Status {
 #[serde(rename_all = "camelCase")]
 pub struct AdaState {
     pub sorts: bool,
+    /// Whether a model on your own computers does it, instead of Claude.
+    pub local: bool,
+    /// The model in Ollama that sorts on this computer, if one was picked.
+    pub local_model: Option<String>,
+    /// The Claude model.
     pub model: String,
     /// Whether this computer has a Claude key.
     pub has_key: bool,
@@ -90,6 +97,11 @@ pub struct AdaState {
     /// Whether Google Drive may be used to match your computers.
     pub matches: bool,
     pub not_matched: Option<String>,
+}
+
+enum Sorter {
+    Local(Ready),
+    Claude { key: String, model: String },
 }
 
 /// The file in Google Drive.
@@ -104,7 +116,7 @@ fn hash(text: &str) -> String {
 }
 
 impl Account {
-    pub fn new(store: Store, google: Google, secrets: Secrets, ai: Ai) -> Self {
+    pub fn new(store: Store, google: Google, secrets: Secrets, ai: Ai, ollama: Ollama) -> Self {
         Self {
             store,
             google,
@@ -115,6 +127,7 @@ impl Account {
             searching: Default::default(),
             opening: Default::default(),
             ai,
+            ollama,
             sorting: Default::default(),
             not_sorted: Default::default(),
             not_matched: Default::default(),
@@ -327,6 +340,8 @@ impl Account {
         let since = self.store.setting("sort")?["since"].as_i64();
         Ok(AdaState {
             sorts: since.is_some(),
+            local: self.sorts_locally()?,
+            local_model: self.store.meta("ollama-model")?,
             model: self.model()?,
             has_key: self.store.meta("claude-key")?.is_some(),
             unsorted: match since {
@@ -349,6 +364,31 @@ impl Account {
         self.store.set_setting("sort", if on { &since } else { &Value::Null })
     }
 
+    /// Your computers share this choice, so that picking your own on one of them keeps mail from Claude on all.
+    fn sorts_locally(&self) -> Result<bool> {
+        Ok(self.store.setting("local")? == json!(true))
+    }
+
+    pub fn set_local(&self, on: bool) -> Result<()> {
+        *self.not_sorted.lock().unwrap() = None;
+        self.store.set_setting("local", &json!(on))
+    }
+
+    pub async fn local_models(&self) -> Result<Vec<LocalModel>> {
+        self.ollama.models().await
+    }
+
+    /// Which model in Ollama sorts here. Each computer has its own, because they differ in what they can run. An empty
+    /// name leaves the sorting to the other computers.
+    pub async fn set_local_model(&self, name: &str) -> Result<()> {
+        *self.not_sorted.lock().unwrap() = None;
+        if name.is_empty() {
+            return self.store.clear_meta("ollama-model");
+        }
+        self.ollama.ready(name).await?;
+        self.store.set_meta("ollama-model", name)
+    }
+
     pub fn set_model(&self, model: &str) -> Result<()> {
         *self.not_sorted.lock().unwrap() = None;
         self.store.set_setting("model", &json!(model))
@@ -367,7 +407,7 @@ impl Account {
         self.store.set_meta("claude-key", "yes")
     }
 
-    /// Sorts what is new, if that is switched on and this computer has a key.
+    /// Sorts what is new, if that is switched on and this computer has what it takes.
     pub async fn sort(&self, progress: impl Fn()) -> Result<()> {
         let Ok(_one) = self.sorting.try_lock() else {
             return Ok(());
@@ -389,28 +429,42 @@ impl Account {
         self.sort(progress).await
     }
 
+    /// What sorts on this computer: a model in Ollama, or Claude with its key. None leaves it to the other computers.
+    /// Neither ever stands in for the other.
+    async fn sorter(&self) -> Result<Option<Sorter>> {
+        if self.sorts_locally()? {
+            return Ok(match self.store.meta("ollama-model")? {
+                Some(name) => Some(Sorter::Local(self.ollama.ready(&name).await?)),
+                None => None,
+            });
+        }
+        if self.store.meta("claude-key")?.is_none() {
+            return Ok(None);
+        }
+        let model = self.model()?;
+        let key = self.secrets.get("claude-key").await?;
+        Ok(key.map(|key| Sorter::Claude { key, model }))
+    }
+
     async fn sort_new(&self, progress: &impl Fn()) -> Result<()> {
-        let mut key = None;
         loop {
-            // Read anew each round, so that switching sorting off stops it.
+            // Read anew each round, so that a change in Settings counts from the next mail on.
             let Some(since) = self.store.setting("sort")?["since"].as_i64() else {
                 return Ok(());
             };
-            let ids = self.store.unsorted(since, SORT_AT_ONCE as u32)?;
-            if ids.is_empty() || self.store.meta("claude-key")?.is_none() {
+            // One at a time on this computer, which has other things to do as well.
+            let at_once = if self.sorts_locally()? { 1 } else { SORT_AT_ONCE };
+            let ids = self.store.unsorted(since, at_once as u32)?;
+            if ids.is_empty() {
                 return Ok(());
             }
-            if key.is_none() {
-                key = self.secrets.get("claude-key").await?;
-            }
-            let Some(key) = &key else {
+            let Some(sorter) = self.sorter().await? else {
                 return Ok(());
             };
-            let model = self.model()?;
             stream::iter(ids)
                 .map(Ok)
-                .try_for_each_concurrent(SORT_AT_ONCE, |id| {
-                    let model = &model;
+                .try_for_each_concurrent(at_once, |id| {
+                    let sorter = &sorter;
                     async move {
                         let Some(c) = self.store.conversation(&id)? else {
                             return Ok(());
@@ -418,7 +472,10 @@ impl Account {
                         let Some(newest) = c.messages.last() else {
                             return Ok(());
                         };
-                        let verdict = self.ai.sort(key, model, &c, newest).await?;
+                        let verdict = match sorter {
+                            Sorter::Local(model) => self.ollama.sort(model, &c, newest).await?,
+                            Sorter::Claude { key, model } => self.ai.sort(key, model, &c, newest).await?,
+                        };
                         self.store.set_sorted(&id, &newest.id, &verdict)?;
                         progress();
                         Ok::<_, Error>(())
@@ -817,6 +874,7 @@ mod tests {
             Ai {
                 base: Some(server.uri()),
             },
+            Ollama::new(Some(server.uri())),
         )
     }
 
@@ -1353,17 +1411,18 @@ mod tests {
         )
     }
 
+    fn recent(id: &str, from: &str) -> Thread {
+        let mut t = thread(id, &["INBOX"]);
+        t["messages"][0]["internalDate"] = json!(store::now().to_string());
+        t["messages"][0]["payload"]["headers"][0]["value"] = json!(from);
+        read(t)
+    }
+
     #[tokio::test]
     async fn sorts_only_when_switched_on() {
         let server = MockServer::start().await;
         let a = with_drive(&server).await;
         a.store.set_meta("drive", "no").unwrap();
-        let recent = |id: &str, from: &str| {
-            let mut t = thread(id, &["INBOX"]);
-            t["messages"][0]["internalDate"] = json!(store::now().to_string());
-            t["messages"][0]["payload"]["headers"][0]["value"] = json!(from);
-            read(t)
-        };
         a.store.save(&recent("good", "Sofie <s@x.dk>")).unwrap();
         a.store.save(&recent("odd", "Sofie <s@x.dk>")).unwrap();
         a.store.save(&recent("mine", "Me <me@x.dk>")).unwrap();
@@ -1416,6 +1475,68 @@ mod tests {
         assert!(kinds["a"].is_none() && kinds["mine"].is_none());
         let state = a.ada().unwrap();
         assert!(state.sorts && state.has_key && state.not_sorted.is_none() && state.unsorted == 0);
+    }
+
+    #[tokio::test]
+    async fn sorts_on_this_computer_without_asking_claude() {
+        let server = MockServer::start().await;
+        let a = with_drive(&server).await;
+        a.store.keep_only(&HashSet::new()).unwrap();
+        a.store.save(&recent("good", "Sofie <s@x.dk>")).unwrap();
+        a.store.set_meta("claude-key", "yes").unwrap();
+        a.secrets.set("claude-key", "sk-ant-x".into()).await.unwrap();
+        Mock::given(wiremock::matchers::path_regex("^/v1/"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let list = json!({"models": [{"name": "small:4b", "size": 5}, {"name": "big:cloud", "size": 1}, {"name": "embed", "size": 2}]});
+        on(&server, "GET", "/api/tags", ok(list)).await;
+        for (name, shown) in [
+            ("small:4b", json!({"capabilities": ["completion", "thinking"]})),
+            (
+                "big:cloud",
+                json!({"capabilities": ["completion"], "remote_host": "https://ollama.com:443"}),
+            ),
+            ("embed", json!({"capabilities": ["embedding"]})),
+        ] {
+            Mock::given(path("/api/show"))
+                .and(body_string_contains(name))
+                .respond_with(ok(shown))
+                .mount(&server)
+                .await;
+        }
+        let answer = "Sure: {\"kind\": \"reply\", \"line\": \"Sofie asks for a date\"}";
+        Mock::given(path("/api/chat"))
+            .and(body_string_contains("\"think\":false"))
+            .respond_with(ok(json!({"message": {"content": answer}, "done_reason": "stop"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        a.set_sorting(true).unwrap();
+        a.set_local(true).unwrap();
+        // Without a model here this computer leaves it to the others, and does not turn to Claude.
+        a.sort(|| ()).await.unwrap();
+        assert_eq!(a.ada().unwrap().unsorted, 1);
+
+        let models = a.local_models().await.unwrap();
+        assert_eq!(models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["small:4b"]);
+        assert!(a.set_local_model("big:cloud").await.is_err());
+        a.set_local_model("small:4b").await.unwrap();
+        a.sort(|| ()).await.unwrap();
+        let sorted = a.store.inbox().unwrap().rows.remove(0).sorted.unwrap();
+        assert_eq!(
+            (sorted.kind.as_str(), sorted.line.as_str()),
+            ("reply", "Sofie asks for a date")
+        );
+        assert!(!a.shared().unwrap().contains("small:4b"));
+    }
+
+    #[tokio::test]
+    async fn says_when_ollama_is_not_running() {
+        let ollama = Ollama::new(Some("http://127.0.0.1:9".into()));
+        assert!(ollama.models().await.unwrap_err().to_string().contains("not running"));
     }
 
     #[tokio::test]

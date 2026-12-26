@@ -4,6 +4,7 @@ mod error;
 mod files;
 mod google;
 mod mail;
+mod ollama;
 mod secrets;
 mod store;
 mod updates;
@@ -12,6 +13,7 @@ use account::{Account, AdaState, Status};
 use ai::Ai;
 use error::{Error, Result};
 use google::{Endpoints, Google};
+use ollama::{LocalModel, Ollama};
 use secrets::Secrets;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
@@ -239,6 +241,27 @@ async fn set_sorting(app: AppHandle, ada: Ada<'_>, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether a model on your own computers sorts, instead of Claude.
+#[tauri::command]
+async fn set_local(app: AppHandle, ada: Ada<'_>, on: bool) -> Result<()> {
+    ada.set_local(on)?;
+    sort_soon(&app, &ada);
+    send_soon(&ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn local_models(ada: Ada<'_>) -> Result<Vec<LocalModel>> {
+    ada.local_models().await
+}
+
+#[tauri::command]
+async fn set_local_model(app: AppHandle, ada: Ada<'_>, model: String) -> Result<()> {
+    ada.set_local_model(&model).await?;
+    sort_soon(&app, &ada);
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_model(app: AppHandle, ada: Ada<'_>, model: String) -> Result<()> {
     ada.set_model(&model)?;
@@ -272,16 +295,19 @@ async fn install_update(app: AppHandle, updates: State<'_, Updates>) -> Result<(
 }
 
 /// Debug builds can talk to a stand-in for Google, with secrets kept in memory. Release builds cannot.
-fn outside_world() -> (Endpoints, Secrets, Ai) {
+fn outside_world() -> (Endpoints, Secrets, Ai, Ollama) {
     #[cfg(debug_assertions)]
     if let Ok(base) = std::env::var("ADA_FAKE_GOOGLE") {
         return (
             Endpoints::local(&base),
             Secrets::Memory(Arc::default()),
-            Ai { base: Some(base) },
+            Ai {
+                base: Some(base.clone()),
+            },
+            Ollama::new(Some(base)),
         );
     }
-    (Endpoints::default(), Secrets::System, Ai::default())
+    (Endpoints::default(), Secrets::System, Ai::default(), Ollama::new(None))
 }
 
 pub fn run() {
@@ -298,12 +324,13 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let (at, secrets, ai) = outside_world();
+            let (at, secrets, ai, ollama) = outside_world();
             let account = Arc::new(Account::new(
                 Store::open(&dir.join("mail.db"))?,
                 Google::new(at),
                 secrets,
                 ai,
+                ollama,
             ));
             app.manage(account);
             Ok(())
@@ -336,6 +363,9 @@ pub fn run() {
             ada_state,
             set_sorting,
             set_model,
+            set_local,
+            local_models,
+            set_local_model,
             set_claude_key,
             resort,
             look_for_update,

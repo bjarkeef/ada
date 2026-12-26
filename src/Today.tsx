@@ -4,7 +4,7 @@ import type { AdaState, Row } from './backend';
 import { shortDate } from './dates';
 import { Done } from './Done';
 import { Acts, Line, type RowActions } from './Inbox';
-import { status, type Group } from './sorting';
+import { heldBack, status, type Group } from './sorting';
 
 type Props = RowActions & {
   needs: Row[];
@@ -35,7 +35,7 @@ export function Today({ needs, groups, ada, open, onGroup, onArchiveAll, selecte
     if (moved) all.current?.querySelector('[data-on=true]')?.scrollIntoView({ block: 'nearest' });
   }, [moved]);
 
-  const sorting = ada.unsorted > 0 && ada.hasKey && !ada.notSorted;
+  const held = heldBack(ada);
   const nothing = !needs.length;
   const over = nothing && ready && !ada.unsorted;
   return (
@@ -49,8 +49,8 @@ export function Today({ needs, groups, ada, open, onGroup, onArchiveAll, selecte
       )}
       {ada.unsorted > 0 && (
         <p className="sorting" role="status">
-          {sorting && <AdaFace size={20} mood="thinking" />}
-          {sorting ? `Ada is sorting ${ada.unsorted} more` : `${ada.unsorted} not sorted yet. ${ada.notSorted ?? 'This computer has no Claude key. Add one in Settings, or let your other computer sort.'}`}
+          {!held && <AdaFace size={20} mood="thinking" />}
+          {held ? `${ada.unsorted} not sorted yet. ${held}` : `Ada is sorting ${ada.unsorted} more`}
         </p>
       )}
       {!nothing && (

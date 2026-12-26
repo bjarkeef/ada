@@ -99,7 +99,7 @@ export function sampleBackend(): Backend {
   const labels: Label[] = [{ id: 'Label_1', name: 'Norhavn' }, { id: 'Label_2', name: 'Paperwork' }];
   const labelled = new Map([['launch', ['Label_1']], ['photos', ['Label_1']], ['invoice', ['Label_2']]]);
   const sorted = new Map(Object.entries(SORTED).map(([id, [kind, line]]) => [id, { kind, line }]));
-  const ada: AdaState = { sorts: true, model: '', hasKey: false, unsorted: 0, notSorted: null, matches: false, notMatched: null };
+  const ada: AdaState = { sorts: true, local: false, localModel: null, model: '', hasKey: false, unsorted: 0, notSorted: null, matches: false, notMatched: null };
   const unread = new Set(THREADS.filter((t) => t[2]).map((t) => t[0]));
   const threads = new Map<string, Saved>(
     THREADS.map(([id, subject, , mails]) => [
@@ -233,6 +233,9 @@ export function sampleBackend(): Backend {
     adaState: async () => ({ ...ada }),
     setSorting: async (on) => void (ada.sorts = on),
     setModel: async () => {},
+    setLocal: async () => {},
+    localModels: async () => [],
+    setLocalModel: async () => {},
     setClaudeKey: async () => {},
     resort: async (id, kind) => void sorted.set(id, { kind, line: sorted.get(id)?.line ?? '' }),
     markRead: async (id) => void unread.delete(id),

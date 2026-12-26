@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { failure, openLink, type AdaState, type Backend } from './backend';
 import type { Choice, Theme } from './theme';
 import { UpdateButton, type Update } from './update';
 
 const KEYS = 'https://platform.claude.com/settings/keys';
+const OLLAMA = 'https://ollama.com/download';
 const DRIVE = 'https://console.cloud.google.com/apis/library/drive.googleapis.com';
 /** Rough costs of sorting 100 ordinary mails, worked out from the prices per token in December 2026. */
 const MODELS = [
@@ -77,7 +78,7 @@ export function Settings({ backend, email, theme, update, ada, onAda, onLeave }:
       <h2>Privacy</h2>
       <div className="card group">
         <div className="setting"><span>Your mail</span><span className="value">On this computer and in Gmail</span></div>
-        <div className="setting"><span>Sent to an AI</span><span className="value">{ada?.sorts && !backend.sample ? 'New mail, to Claude' : 'Nothing'}</span></div>
+        <div className="setting"><span>Read by an AI</span><span className="value">{!ada?.sorts || backend.sample ? 'Nothing' : ada.local ? 'New mail, on your own computer' : 'New mail, sent to Claude'}</span></div>
       </div>
       {update.version && (
         <>
@@ -129,6 +130,16 @@ function Sorting({ backend, ada, onAda }: { backend: Backend; ada: AdaState; onA
           <button className="sw" role="switch" aria-checked={ada.sorts} aria-labelledby="sorts" disabled={!!busy} onClick={() => void run('sort', () => backend.setSorting(!ada.sorts))} />
         </div>
         {!backend.sample && (
+          <label className="setting">
+            <span>Sort with</span>
+            <select value={ada.local ? 'ollama' : 'claude'} disabled={!!busy} onChange={(e) => void run('local', () => backend.setLocal(e.target.value === 'ollama'))}>
+              <option value="claude">Claude</option>
+              <option value="ollama">Ollama, on your own computer</option>
+            </select>
+          </label>
+        )}
+        {!backend.sample && ada.local && <Local backend={backend} picked={ada.localModel ?? ''} busy={!!busy} onPick={(m) => void run('model', () => backend.setLocalModel(m))} />}
+        {!backend.sample && !ada.local && (
           <>
             {ada.hasKey ? (
               <div className="setting">
@@ -166,8 +177,10 @@ function Sorting({ backend, ada, onAda }: { backend: Backend; ada: AdaState; onA
       {(note || ada.notSorted) && <p role="alert" className="alert">{note || ada.notSorted}</p>}
       <p className="note">
         {backend.sample
-          ? 'The sample mail is already sorted, and nothing is sent. With your own mail, Claude does the sorting.'
-          : 'While this is on, Ada sends new inbox mail to Anthropic, the company behind Claude: who it is from and to, the subject, the names of attached files, whether you wrote before, and the text of the newest message. It starts with the last 7 days. Anthropic keeps what it gets from Opus 5.6 for 30 days and does not train on it without your permission. The costs are estimates and go on the bill for your key.'}
+          ? 'The sample mail is already sorted, and nothing is sent. With your own mail, you choose what sorts it: Claude, or a model on your own computer.'
+          : ada.local
+            ? 'While this is on, a model in Ollama on this computer reads new inbox mail, starting with the last 7 days. The mail is not sent anywhere. Your other computers get the result and follow this choice, but each picks its own model.'
+            : 'While this is on, Ada sends new inbox mail to Anthropic, the company behind Claude: who it is from and to, the subject, the names of attached files, whether you wrote before, and the text of the newest message. It starts with the last 7 days. Anthropic keeps what it gets from Opus 5.6 for 30 days and does not train on it without your permission. The costs are estimates and go on the bill for your key.'}
       </p>
       {!backend.sample && (
         <>
@@ -191,5 +204,44 @@ function Sorting({ backend, ada, onAda }: { backend: Backend; ada: AdaState; onA
         </>
       )}
     </>
+  );
+}
+
+/** Picks the model in Ollama. */
+function Local({ backend, picked, busy, onPick }: { backend: Backend; picked: string; busy: boolean; onPick(model: string): void }) {
+  const [models, setModels] = useState<{ name: string; size: number }[] | null>(null);
+  const [problem, setProblem] = useState('');
+  const look = useCallback(async () => {
+    setModels(null);
+    setProblem('');
+    try {
+      setModels(await backend.localModels());
+    } catch (e) {
+      setProblem(failure(e).message);
+    }
+  }, [backend]);
+  useEffect(() => void look(), [look]);
+  if (!models && !problem) return <div className="setting"><span>Model</span><span className="value">Asking Ollama</span></div>;
+  if (!models?.length) {
+    return (
+      <div className="setting">
+        <span>{problem || 'Ollama has no model yet. A good first one is gemma4:e4b. To get it, run: ollama pull gemma4:e4b'}</span>
+        <span className="line">
+          {problem && <button className="quiet" onClick={() => openLink(OLLAMA)}>Get Ollama</button>}
+          <button className="quiet" onClick={() => void look()}>Try again</button>
+        </span>
+      </div>
+    );
+  }
+  const gone = picked && !models.some((m) => m.name === picked);
+  return (
+    <label className="setting">
+      <span>Model on this computer</span>
+      <select value={picked} disabled={busy} onChange={(e) => onPick(e.target.value)}>
+        <option value="">None</option>
+        {gone && <option value={picked}>{picked}, no longer in Ollama</option>}
+        {models.map((m) => <option key={m.name} value={m.name}>{m.name}, {(m.size / 1e9).toFixed(1)} GB</option>)}
+      </select>
+    </label>
   );
 }

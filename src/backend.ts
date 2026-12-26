@@ -27,6 +27,11 @@ export type Label = { id: string; name: string };
 /** How Ada is set up, and what holds it up. */
 export type AdaState = {
   sorts: boolean;
+  /** Whether a model on your own computers does it, instead of Claude. */
+  local: boolean;
+  /** The model in Ollama that sorts on this computer. */
+  localModel: string | null;
+  /** The Claude model. */
   model: string;
   /** Whether this computer has a Claude key. */
   hasKey: boolean;
@@ -104,6 +109,11 @@ export interface Backend {
   adaState(): Promise<AdaState>;
   setSorting(on: boolean): Promise<void>;
   setModel(model: string): Promise<void>;
+  setLocal(on: boolean): Promise<void>;
+  /** What Ollama has on this computer. Fails when it is not running. */
+  localModels(): Promise<{ name: string; size: number }[]>;
+  /** An empty name leaves the sorting to the other computers. */
+  setLocalModel(model: string): Promise<void>;
   /** Fails when Anthropic does not accept the key. An empty one removes it. */
   setClaudeKey(key: string): Promise<void>;
   /** Corrects how Ada sorted a mail. */
@@ -141,6 +151,9 @@ export const gmail: Backend = {
   bringBack: (id, at) => invoke('bring_back', { id, at }),
   adaState: () => invoke('ada_state'),
   setSorting: (on) => invoke('set_sorting', { on }),
+  setLocal: (on) => invoke('set_local', { on }),
+  localModels: () => invoke('local_models'),
+  setLocalModel: (model) => invoke('set_local_model', { model }),
   setModel: (model) => invoke('set_model', { model }),
   setClaudeKey: (key) => invoke('set_claude_key', { key }),
   resort: (id, kind) => invoke('resort', { id, kind }),

@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 
 const PORT = 8787;
 /** NO_DRIVE=1 acts like someone who did not allow Google Drive. */
-const { NO_DRIVE } = process.env;
+const { NO_DRIVE, NO_OLLAMA } = process.env;
 const ME = 'you@example.com';
 const now = Date.now();
 const b64 = (s) => Buffer.from(s).toString('base64url');
@@ -136,6 +136,14 @@ createServer(async (req, res) => {
       id: 'msg_1', type: 'message', role: 'assistant', model, stop_reason: 'end_turn', stop_sequence: null,
       content: [{ type: 'text', text: JSON.stringify(sorted(mail.subject)) }], usage: { input_tokens: 900, output_tokens: 40 },
     });
+  }
+  // Ollama. NO_OLLAMA=1 acts like a computer that has none.
+  if (url.pathname.startsWith('/api/')) {
+    if (NO_OLLAMA) return req.socket.destroy();
+    if (url.pathname === '/api/tags') return send({ models: [{ name: 'gemma4:12b', size: 7_700_000_000 }, { name: 'gemma4:31b-cloud', size: 384 }] });
+    if (url.pathname === '/api/show') return send({ capabilities: ['completion', 'thinking'] });
+    await new Promise((done) => setTimeout(done, 800));
+    return send({ message: { role: 'assistant', content: JSON.stringify(sorted(JSON.parse(JSON.parse(body).messages[1].content).subject)) }, done: true, done_reason: 'stop' });
   }
   const shared = url.pathname.match(/\/drive\/v3\/files(?:\/(\w+))?$/);
   if (shared) {
