@@ -27,6 +27,11 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
   /** The highlighted conversation. Kept by id, because mail that arrives moves the lines. */
   const [selected, setSelected] = useState('');
   const place = useRef(0);
+  const [moved, setMoved] = useState(0);
+  const moveTo = (id: string) => {
+    setSelected(id);
+    setMoved((n) => n + 1);
+  };
   const [toast, setToast] = useState<Toast | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [synced, setSynced] = useState<number | null>(null);
@@ -103,8 +108,8 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
   useEffect(() => {
     place.current = current;
     // Until the first answer from Gmail the highlight waits at the top for the newest mail.
-    if (synced && currentId) setSelected(currentId);
-  }, [current, currentId, synced]);
+    if (synced && at < 0 && currentId) setSelected(currentId);
+  }, [at, current, currentId, synced]);
 
   const getOlder = async () => {
     if (older === 'busy') return;
@@ -192,12 +197,13 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     return apply;
   };
 
-  const archive = async (id: string) => {
+  /** `select` leaves the list where it is when the pointer does the archiving. */
+  const archive = async (id: string, select = moveTo) => {
     const at = list.findIndex((r) => r.id === id);
     const rest = list.filter((r) => r.id !== id);
     if (at >= 0) {
       setRows(rest);
-      setSelected(rest[Math.min(at, rest.length - 1)]?.id ?? '');
+      select(rest[Math.min(at, rest.length - 1)]?.id ?? '');
       setCleared((n) => n + 1);
     }
     const apply = placeInInbox(id, false);
@@ -229,7 +235,7 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
       show(now);
       const at = now.rows.findIndex((r) => r.id === id);
       if (at >= 0) {
-        setSelected(id);
+        moveTo(id);
         setCleared((n) => Math.max(0, n - 1));
       }
     } catch (e) {
@@ -260,7 +266,7 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     const to = Math.max(0, Math.min(through.length - 1, from < 0 ? current : from + by));
     if (screen.at === 'thread') {
       if (to !== from) void open(through[to], screen.trail);
-    } else setSelected(through[to].id);
+    } else moveTo(through[to].id);
   };
 
   const canArchive = screen.at === 'thread' ? screen.row.inInbox || list.some((r) => r.id === screen.thread.id) : screen.at === 'inbox' && !!list[current];
@@ -371,10 +377,11 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
             older={more ? older : null}
             heldUp={heldUp}
             selected={current}
+            moved={moved}
             cleared={cleared}
             onSelect={(i) => setSelected(list[i].id)}
             onOpen={(r) => void open(r)}
-            onArchive={(r) => void archive(r.id)}
+            onArchive={(r) => void archive(r.id, setSelected)}
             onOlder={() => void getOlder()}
           />
         )}

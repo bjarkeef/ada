@@ -157,12 +157,19 @@ impl Account {
         Ok(())
     }
 
-    /// Sends local changes, then brings in what is new. `progress` runs whenever something was saved.
+    /// Sends local changes, then brings in what is new. `progress` runs whenever something was saved, except that new
+    /// mail comes in all at once when there is already a list to look at, so that the list moves only once.
     pub async fn sync(&self, progress: impl Fn()) -> Result<()> {
         let _turn = self.turn.lock().await;
         let client = self.client().await?;
         let gmail = self.google.session(&client, &self.secrets);
         self.send_changes(&gmail).await?;
+        let empty = self.store.inbox()?.rows.is_empty();
+        let each = || {
+            if empty {
+                progress();
+            }
+        };
 
         if let Some(from) = self.store.meta("history-id")? {
             match gmail.changes(&from).await {
@@ -175,7 +182,8 @@ impl Account {
                     }
                     if ids.len() <= TOO_MANY {
                         let whole = ids.len() <= FEW;
-                        self.fetch(&gmail, ids, whole, &progress).await?;
+                        self.fetch(&gmail, ids, whole, &each).await?;
+                        progress();
                         return self.store.set_meta("history-id", &c.history_id);
                     }
                 }
@@ -190,13 +198,13 @@ impl Account {
         // Only the first words. The whole text would use up Google's limit for a minute, and everything else would wait.
         self.lines(&gmail, &newest)
             .try_for_each(|(id, line)| {
-                let progress = &progress;
+                let each = &each;
                 async move {
                     match line {
                         Some(t) => self.store.save(&t)?,
                         None => self.store.remove(id)?,
                     }
-                    progress();
+                    each();
                     Ok(())
                 }
             })

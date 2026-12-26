@@ -5,4 +5,5 @@ src-tauri/gen
 client_secret*.json
 *.db
 .DS_Store
-CLAUDE*.md
+# Local working notes
+/CL*.md

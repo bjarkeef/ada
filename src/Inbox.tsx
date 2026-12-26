@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import type { Row } from './backend';
 import { shortDate } from './dates';
 import { Done } from './Done';
@@ -13,6 +13,8 @@ type Props = {
   older: Older | null;
   heldUp: boolean;
   selected: number;
+  /** Goes up each time the person moves the highlight, which brings it into view. */
+  moved: number;
   cleared: number;
   onSelect(i: number): void;
   onOpen(row: Row): void;
@@ -20,18 +22,20 @@ type Props = {
   onOlder(): void;
 };
 
-export function Inbox({ rows, waiting, older, heldUp, selected, cleared, onSelect, onOpen, onArchive, onOlder }: Props) {
+export function Inbox({ rows, waiting, older, heldUp, selected, moved, cleared, onSelect, onOpen, onArchive, onOlder }: Props) {
   const list = useRef<HTMLDivElement>(null);
   const latest = useRef({ onSelect, onOpen, onArchive });
   latest.current = { onSelect, onOpen, onArchive };
+  useSteadyLines(list, selected, cleared, onSelect);
   useEffect(() => {
     list.current?.children[selected]?.scrollIntoView({ block: 'nearest' });
-  }, [selected]);
+    // Mail that arrives also changes `selected`, and must not scroll.
+  }, [moved]);
 
   if (!rows) return null;
   if (!rows.length && !older && !waiting) return <Done cleared={cleared} />;
   return (
-    <div className="wide">
+    <div className="wide steady">
       <h1 className="title">Inbox</h1>
       {!rows.length && !older && <p className="empty">Getting your newest conversations.</p>}
       <div ref={list}>
@@ -40,6 +44,59 @@ export function Inbox({ rows, waiting, older, heldUp, selected, cleared, onSelec
       {older && <End state={older} heldUp={heldUp} length={rows.length} onOlder={onOlder} />}
     </div>
   );
+}
+
+/**
+ * Keeps what you are reading in place when something changes above it. At the top of the list, new mail shows at once
+ * instead. The Mac window cannot do this by itself, so the browser's own way is off for the inbox in both.
+ */
+function useSteadyLines(list: RefObject<HTMLDivElement | null>, selected: number, cleared: number, onSelect: (i: number) => void) {
+  const before = useRef<{ lines: { line: HTMLElement; top: number }[]; cleared: number }>({ lines: [], cleared });
+  const scroll = useRef(0);
+  useEffect(() => {
+    const note = (e: Event) => {
+      if (e.target instanceof HTMLElement && e.target === list.current?.closest('main')) scroll.current = e.target.scrollTop;
+    };
+    window.addEventListener('scroll', note, { capture: true, passive: true });
+    return () => window.removeEventListener('scroll', note, { capture: true });
+  }, [list]);
+
+  useLayoutEffect(() => {
+    const view = list.current?.closest('main');
+    if (!list.current || !view) return;
+    const lines = Array.from(list.current.children as HTMLCollectionOf<HTMLElement>, (line) => ({ line, top: line.offsetTop }));
+    const old = before.current;
+    before.current = { lines, cleared };
+    // After your own archive the next line closes the gap, right under the pointer.
+    if (!old.lines.length || old.cleared !== cleared) return;
+
+    const height = view.clientHeight;
+    let start = view.scrollTop;
+    // A list that got shorter has already pulled its end up.
+    if (start < scroll.current && start + height >= view.scrollHeight - 1) start = scroll.current;
+    const on = lines[selected];
+    const was = old.lines.find((o) => o.line === on?.line);
+
+    const inView = (top: number) => top >= start && top < start + height;
+    if (start <= old.lines[0].top) {
+      // One or two new mails leave the highlight on its conversation. When a whole screen comes in, it starts over.
+      if (was && inView(was.top) && !inView(on.top) && on.top - was.top > height / 2) onSelect(0);
+      return;
+    }
+    // A line with a new reply moves by itself, so what most lines in view did counts.
+    const moves = new Map<number, number>();
+    for (const { line, top } of old.lines) {
+      if (inView(top) && line.isConnected) moves.set(line.offsetTop - top, (moves.get(line.offsetTop - top) ?? 0) + 1);
+    }
+    const [by] = [...moves].reduce((most, m) => (m[1] > most[1] ? m : most), [0, 0]);
+    if (view.scrollTop !== start + by) view.scrollTop = start + by;
+    scroll.current = view.scrollTop;
+    if (was && inView(was.top) && !inView(on.top - by)) {
+      // The highlighted line left on its own. The one that took its place is what you are looking at.
+      const next = lines.findIndex((l) => l.top - by >= was.top);
+      onSelect(next < 0 ? lines.length - 1 : next);
+    }
+  });
 }
 
 type LineProps = { row: Row; i: number; on: boolean; latest: { current: Pick<Props, 'onSelect' | 'onOpen' | 'onArchive'> } };

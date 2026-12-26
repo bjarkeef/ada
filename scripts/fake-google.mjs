@@ -93,6 +93,16 @@ createServer(async (req, res) => {
     res.writeHead(302, { location: back.href });
     return res.end();
   }
+  // curl -X POST http://127.0.0.1:8787/new?count=3 brings in new mail.
+  if (url.pathname === '/new') {
+    for (let i = 0; i < Number(url.searchParams.get('count') ?? 1); i++) {
+      const id = `new${++history}`;
+      const ago = (now - Date.now()) / 3_600_000;
+      threads.set(id, { id, messages: [message(`${id}a`, 'Marta Riis <marta@example.com>', `New mail ${history}`, ago, 'This just came in.')] });
+      changes.push({ at: history, id, added: true });
+    }
+    return send({});
+  }
   if (url.pathname === '/token')
     return send({ access_token: 'access', refresh_token: 'refresh', expires_in: 3599, scope: 'https://www.googleapis.com/auth/gmail.modify' });
   if (url.pathname === '/revoke') return send({});
@@ -106,7 +116,10 @@ createServer(async (req, res) => {
   if (url.pathname === '/gmail/profile') return send({ emailAddress: ME, historyId: String(history) });
   if (url.pathname === '/gmail/history') {
     const from = Number(url.searchParams.get('startHistoryId'));
-    return send({ historyId: String(history), history: changes.filter((c) => c.at > from).map((c) => ({ messages: [{ id: 'x', threadId: c.id }] })) });
+    return send({ historyId: String(history), history: changes.filter((c) => c.at > from).map((c) => {
+      const m = { id: 'x', threadId: c.id, labelIds: ['INBOX'] };
+      return { messages: [m], ...(c.added ? { messagesAdded: [{ message: m }] } : {}) };
+    }) });
   }
   if (url.pathname === '/gmail/threads') {
     const from = Number(url.searchParams.get('pageToken') ?? 0);
