@@ -1,0 +1,99 @@
+name: Installers
+
+# Started by hand, so a version goes out only when you decide.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          if [ -z "$KEY" ] || [ -z "$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)" ]; then
+            echo "::error::The key that signs updates is missing. See Updates in the README."
+            exit 1
+          fi
+      # Ada only updates to a higher version, so each release needs its own.
+      - id: version
+        run: |
+          TAG="v$(jq -r .version package.json)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft || echo none)
+          if [ "$DRAFT" = false ]; then
+            echo "::error::$TAG is already released. Raise the version in package.json first."
+            exit 1
+          fi
+          if [ "$DRAFT" = none ]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Ada ${TAG#v}" --notes "Ada updates itself to this version. To install it the first time, take the .dmg on a Mac or the .exe on Windows. Each system asks before opening it."
+          fi
+
+  build:
+    needs: draft
+    env:
+      TAG: ${{ needs.draft.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Mac
+            os: macos-latest
+            target: universal-apple-darwin
+            bundles: app,dmg
+            files: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg src-tauri/target/universal-apple-darwin/release/bundle/macos/Ada.app.tar.gz*
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            files: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe*
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - if: matrix.name == 'Mac'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/release.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+      - run: gh release upload "$TAG" ${{ matrix.files }} --clobber
+        shell: bash
+
+  publish:
+    needs: [draft, build]
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.draft.outputs.tag }}
+    steps:
+      # latest.json is what an installed Ada reads to find a new version.
+      - run: |
+          gh release download "$TAG" --pattern '*.sig'
+          jq -n --arg version "${TAG#v}" --arg at "https://github.com/$GH_REPO/releases/download/$TAG" \
+            --arg windows "$(basename *.exe.sig .sig)" --rawfile mac Ada.app.tar.gz.sig --rawfile win *.exe.sig '
+            {url: "\($at)/Ada.app.tar.gz", signature: $mac} as $m
+            | {version: $version, platforms: {
+                "darwin-aarch64": $m, "darwin-x86_64": $m,
+                "windows-x86_64": {url: "\($at)/\($windows)", signature: $win}}}' > latest.json
+          gh release upload "$TAG" latest.json --clobber
+          gh release edit "$TAG" --draft=false --latest --target "$GITHUB_SHA"
