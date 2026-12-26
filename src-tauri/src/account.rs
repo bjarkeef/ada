@@ -1,16 +1,19 @@
 //! One signed-in Gmail account: its local copy, its sign-in and the sync between the two.
 
 use crate::{
+    ai::{Ai, MODEL},
     error::{Error, Result},
     files,
-    google::{Client, Google, InInbox, Session},
+    google::{self, Client, Google, InInbox, Session},
     mail::{self, GmailThread, Thread},
     secrets::Secrets,
-    store::{Conversation, Row, Rows, Store},
+    store::{self, Conversation, LATER, Label, Note, Row, Rows, Store},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -39,6 +42,11 @@ const PAUSE: Duration = Duration::from_secs(5);
 const FAILURES: usize = 5;
 /// Past this many changed conversations, starting over is cheaper than catching up.
 const TOO_MANY: usize = 200;
+/// The Gmail label on mail that is put off, so it can be found there too.
+const LATER_NAME: &str = "Ada/Later";
+/// Switching sorting on also sorts the mail of the last week.
+const SORT_BACK: i64 = 7 * 86_400_000;
+const SORT_AT_ONCE: usize = 4;
 
 pub struct Account {
     pub store: Store,
@@ -51,6 +59,12 @@ pub struct Account {
     signing_in: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     searching: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     opening: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    ai: Ai,
+    /// Held by the one that sorts.
+    sorting: Mutex<()>,
+    /// Why the last try to sort, or to match with the other computers, went wrong.
+    not_sorted: std::sync::Mutex<Option<String>>,
+    not_matched: std::sync::Mutex<Option<String>>,
     /// Where files went since Ada started, by message and part, so that opening one twice does not save it twice.
     saved: std::sync::Mutex<HashMap<(String, String), PathBuf>>,
 }
@@ -62,8 +76,35 @@ pub struct Status {
     pub has_key: bool,
 }
 
+/// How Ada is set up, and what holds it up.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaState {
+    pub sorts: bool,
+    pub model: String,
+    /// Whether this computer has a Claude key.
+    pub has_key: bool,
+    /// How many mails wait to be sorted.
+    pub unsorted: usize,
+    pub not_sorted: Option<String>,
+    /// Whether Google Drive may be used to match your computers.
+    pub matches: bool,
+    pub not_matched: Option<String>,
+}
+
+/// The file in Google Drive.
+#[derive(Serialize, Deserialize)]
+struct Shared {
+    version: u32,
+    notes: Vec<Note>,
+}
+
+fn hash(text: &str) -> String {
+    STANDARD.encode(Sha256::digest(text))
+}
+
 impl Account {
-    pub fn new(store: Store, google: Google, secrets: Secrets) -> Self {
+    pub fn new(store: Store, google: Google, secrets: Secrets, ai: Ai) -> Self {
         Self {
             store,
             google,
@@ -73,6 +114,10 @@ impl Account {
             signing_in: Default::default(),
             searching: Default::default(),
             opening: Default::default(),
+            ai,
+            sorting: Default::default(),
+            not_sorted: Default::default(),
+            not_matched: Default::default(),
             saved: Default::default(),
         }
     }
@@ -103,7 +148,7 @@ impl Account {
             },
             None => self.client().await?,
         };
-        let refresh = tokio::select! {
+        let (refresh, drive) = tokio::select! {
             r = self.google.sign_in(&client, open) => r?,
             _ = stopped => return Err(Error::Cancelled),
         };
@@ -116,6 +161,7 @@ impl Account {
         self.secrets.set("client-secret", client.secret).await?;
         self.secrets.set("refresh-token", refresh).await?;
         self.store.set_meta("client-id", &client.id)?;
+        self.store.set_meta("drive", if drive { "yes" } else { "no" })?;
         self.store.set_meta("email", &profile.email_address)
     }
 
@@ -136,41 +182,280 @@ impl Account {
         self.saved.lock().unwrap().clear();
         self.store.wipe()?;
         self.secrets.clear("refresh-token").await?;
-        self.secrets.clear("client-secret").await
+        self.secrets.clear("client-secret").await?;
+        self.secrets.clear("claude-key").await
     }
 
     /// Tells Gmail about changes made here.
     pub async fn flush(&self) -> Result<()> {
         let _turn = self.turn.lock().await;
         let client = self.client().await?;
-        self.send_changes(&self.google.session(&client, &self.secrets)).await
+        let gmail = self.google.session(&client, &self.secrets);
+        self.send_changes(&gmail).await?;
+        // Several quick changes wait for their turn here, and the first one takes them all along.
+        if self.store.meta("shared-text")? != Some(hash(&self.shared()?)) {
+            self.match_up(&gmail).await?;
+        }
+        Ok(())
     }
 
     async fn send_changes(&self, gmail: &Session<'_>) -> Result<()> {
         for p in self.store.pending()? {
-            match gmail.set_label(&p.thread, &p.label, p.on).await {
+            let sent = match (p.label.as_str(), p.on) {
+                (LATER, _) => match self.later_label(gmail, p.on).await? {
+                    Some(id) => gmail.set_label(&p.thread, &id, p.on).await,
+                    None => Ok(()),
+                },
+                ("STARRED", true) => match self.store.newest_message(&p.thread)? {
+                    Some(id) => gmail.star(&id).await,
+                    None => Ok(()),
+                },
+                _ => gmail.set_label(&p.thread, &p.label, p.on).await,
+            };
+            match sent {
                 Ok(()) => self.store.settle(p.seq)?,
                 Err(Error::Status(404)) => self.store.remove(&p.thread)?,
+                // The label was deleted in Gmail. The rest of the queue must not wait for it.
+                Err(Error::Status(400)) => {
+                    self.store.clear_meta("later-label")?;
+                    self.store.settle(p.seq)?;
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
-    /// Sends local changes, then brings in what is new. `progress` runs whenever something was saved, except that new
-    /// mail comes in all at once when there is already a list to look at, so that the list moves only once.
+    /// The id of the label for mail that is put off, which is made when it is first needed.
+    async fn later_label(&self, gmail: &Session<'_>, make: bool) -> Result<Option<String>> {
+        if let Some(id) = self.store.meta("later-label")? {
+            return Ok(Some(id));
+        }
+        let here = gmail.labels().await?.into_iter().find(|l| l.name == LATER_NAME);
+        let id = match here {
+            Some(l) => l.id,
+            None if make => gmail.make_label(LATER_NAME).await?.id,
+            None => return Ok(None),
+        };
+        self.store.set_meta("later-label", &id)?;
+        Ok(Some(id))
+    }
+
+    /// Makes a label in Gmail, or finds the one with that name.
+    pub async fn make_label(&self, name: &str) -> Result<Label> {
+        let client = self.client().await?;
+        let gmail = self.google.session(&client, &self.secrets).urgent();
+        let made = match gmail.make_label(name).await {
+            Err(Error::Status(409)) => {
+                self.get_labels(&gmail).await?;
+                let same = |l: &Label| l.name.to_lowercase() == name.to_lowercase();
+                let here = self.store.labels()?.into_iter().find(same);
+                return here.ok_or(Error::Google("Gmail does not allow this name for a label.".into()));
+            }
+            Err(Error::Status(400)) => {
+                return Err(Error::Google("Gmail does not allow this name for a label.".into()));
+            }
+            made => made?,
+        };
+        self.get_labels(&gmail).await?;
+        Ok(Label {
+            id: made.id,
+            name: made.name,
+        })
+    }
+
+    async fn get_labels(&self, gmail: &Session<'_>) -> Result<()> {
+        let labels = gmail.labels().await?.into_iter().filter(|l| l.name != LATER_NAME);
+        let labels: Vec<_> = labels.map(|l| Label { id: l.id, name: l.name }).collect();
+        self.store.set_labels(&labels)
+    }
+
+    /// What this computer has to share, as it stands in the file.
+    fn shared(&self) -> Result<String> {
+        let notes = self.store.notes(store::now())?;
+        serde_json::to_string(&Shared { version: 1, notes }).map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// Matches Later, sorting and settings with your other computers. Everything both know is kept, so it does not
+    /// matter who writes last: whoever misses something in the file adds it again.
+    async fn match_up(&self, gmail: &Session<'_>) -> Result<()> {
+        if self.store.meta("drive")?.as_deref() != Some("yes") {
+            return Ok(());
+        }
+        let result = self.match_notes(gmail).await;
+        *self.not_matched.lock().unwrap() = match &result {
+            Err(e) if !matches!(e, Error::Offline) => Some(e.to_string()),
+            _ => None,
+        };
+        result
+    }
+
+    async fn match_notes(&self, gmail: &Session<'_>) -> Result<()> {
+        let mut files = gmail.shared_files().await?;
+        let seal = |files: &[google::SharedFile]| {
+            let each = files.iter().map(|f| format!("{} {}", f.id, f.md5_checksum));
+            each.collect::<Vec<_>>().join("\n")
+        };
+        if self.store.meta("shared-seen")? != Some(seal(&files)) {
+            for (i, file) in files.iter().enumerate() {
+                let text = gmail.read_shared(&file.id).await?;
+                if i == 0 {
+                    self.store.set_meta("shared-text", &hash(&text))?;
+                }
+                // Empty when the other computer has made it but not written it yet.
+                if !text.trim().is_empty() {
+                    let theirs: Shared = serde_json::from_str(&text)
+                        .map_err(|_| Error::Google("Ada could not read its file in Google Drive.".into()))?;
+                    self.store.take_notes(&theirs.notes)?;
+                }
+            }
+            self.store.set_meta("shared-seen", &seal(&files))?;
+        }
+        let text = self.shared()?;
+        if self.store.meta("shared-text")? == Some(hash(&text)) {
+            return Ok(());
+        }
+        if files.is_empty() {
+            files.push(gmail.make_shared().await?);
+        }
+        files[0] = gmail.write_shared(&files[0].id, &text).await?;
+        self.store.set_meta("shared-text", &hash(&text))?;
+        self.store.set_meta("shared-seen", &seal(&files))
+    }
+
+    pub fn ada(&self) -> Result<AdaState> {
+        let since = self.store.setting("sort")?["since"].as_i64();
+        Ok(AdaState {
+            sorts: since.is_some(),
+            model: self.model()?,
+            has_key: self.store.meta("claude-key")?.is_some(),
+            unsorted: match since {
+                Some(since) => self.store.count_unsorted(since)?,
+                None => 0,
+            },
+            not_sorted: self.not_sorted.lock().unwrap().clone(),
+            matches: self.store.meta("drive")?.as_deref() == Some("yes"),
+            not_matched: self.not_matched.lock().unwrap().clone(),
+        })
+    }
+
+    fn model(&self) -> Result<String> {
+        Ok(self.store.setting("model")?.as_str().unwrap_or(MODEL).into())
+    }
+
+    pub fn set_sorting(&self, on: bool) -> Result<()> {
+        *self.not_sorted.lock().unwrap() = None;
+        let since = json!({"since": store::now() - SORT_BACK});
+        self.store.set_setting("sort", if on { &since } else { &Value::Null })
+    }
+
+    pub fn set_model(&self, model: &str) -> Result<()> {
+        *self.not_sorted.lock().unwrap() = None;
+        self.store.set_setting("model", &json!(model))
+    }
+
+    /// Saves a Claude key once Anthropic says it works, or removes it.
+    pub async fn set_claude_key(&self, key: &str) -> Result<()> {
+        let key = key.trim();
+        *self.not_sorted.lock().unwrap() = None;
+        if key.is_empty() {
+            self.store.clear_meta("claude-key")?;
+            return self.secrets.clear("claude-key").await;
+        }
+        self.ai.check(key).await?;
+        self.secrets.set("claude-key", key.into()).await?;
+        self.store.set_meta("claude-key", "yes")
+    }
+
+    /// Sorts what is new, if that is switched on and this computer has a key.
+    pub async fn sort(&self, progress: impl Fn()) -> Result<()> {
+        let Ok(_one) = self.sorting.try_lock() else {
+            return Ok(());
+        };
+        let result = self.sort_new(&progress).await;
+        let problem = result.as_ref().err().map(|e| e.to_string());
+        let before = std::mem::replace(&mut *self.not_sorted.lock().unwrap(), problem.clone());
+        if before != problem {
+            progress();
+        }
+        result
+    }
+
+    /// Sorts a mail whose text just came. After a problem it waits for the next sync instead of trying for every mail.
+    pub async fn sort_more(&self, progress: impl Fn()) -> Result<()> {
+        if self.not_sorted.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        self.sort(progress).await
+    }
+
+    async fn sort_new(&self, progress: &impl Fn()) -> Result<()> {
+        let mut key = None;
+        loop {
+            // Read anew each round, so that switching sorting off stops it.
+            let Some(since) = self.store.setting("sort")?["since"].as_i64() else {
+                return Ok(());
+            };
+            let ids = self.store.unsorted(since, SORT_AT_ONCE as u32)?;
+            if ids.is_empty() || self.store.meta("claude-key")?.is_none() {
+                return Ok(());
+            }
+            if key.is_none() {
+                key = self.secrets.get("claude-key").await?;
+            }
+            let Some(key) = &key else {
+                return Ok(());
+            };
+            let model = self.model()?;
+            stream::iter(ids)
+                .map(Ok)
+                .try_for_each_concurrent(SORT_AT_ONCE, |id| {
+                    let model = &model;
+                    async move {
+                        let Some(c) = self.store.conversation(&id)? else {
+                            return Ok(());
+                        };
+                        let Some(newest) = c.messages.last() else {
+                            return Ok(());
+                        };
+                        let verdict = self.ai.sort(key, model, &c, newest).await?;
+                        self.store.set_sorted(&id, &newest.id, &verdict)?;
+                        progress();
+                        Ok::<_, Error>(())
+                    }
+                })
+                .await?;
+        }
+    }
+
+    /// Sends local changes, then brings in what is new. `progress` runs whenever something was saved.
     pub async fn sync(&self, progress: impl Fn()) -> Result<()> {
         let _turn = self.turn.lock().await;
         let client = self.client().await?;
         let gmail = self.google.session(&client, &self.secrets);
         self.send_changes(&gmail).await?;
+        self.catch_up(&gmail, &progress).await?;
+        self.get_labels(&gmail).await?;
+        // Your other computers first, so that mail you dealt with there does not come back here. When that fails, the
+        // mail comes back all the same.
+        let _ = self.match_up(&gmail).await;
+        self.look_up(&gmail, &self.store.put_off_elsewhere()?).await?;
+        if self.store.wake(store::now())? {
+            self.send_changes(&gmail).await?;
+            let _ = self.match_up(&gmail).await;
+        }
+        progress();
+        Ok(())
+    }
+
+    async fn catch_up(&self, gmail: &Session<'_>, progress: &impl Fn()) -> Result<()> {
+        // New mail comes in all at once when there is already a list to look at, so that the list moves only once.
         let empty = self.store.inbox()?.rows.is_empty();
         let each = || {
             if empty {
                 progress();
             }
         };
-
         if let Some(from) = self.store.meta("history-id")? {
             match gmail.changes(&from).await {
                 Ok(c) => {
@@ -182,8 +467,7 @@ impl Account {
                     }
                     if ids.len() <= TOO_MANY {
                         let whole = ids.len() <= FEW;
-                        self.fetch(&gmail, ids, whole, &each).await?;
-                        progress();
+                        self.fetch(gmail, ids, whole, &each).await?;
                         return self.store.set_meta("history-id", &c.history_id);
                     }
                 }
@@ -196,7 +480,7 @@ impl Account {
         let position = gmail.profile().await?.history_id;
         let (newest, more) = gmail.inbox(&HashSet::new(), FIRST_SYNC).await?;
         // Only the first words. The whole text would use up Google's limit for a minute, and everything else would wait.
-        self.lines(&gmail, &newest)
+        self.lines(gmail, &newest)
             .try_for_each(|(id, line)| {
                 let each = &each;
                 async move {
@@ -213,7 +497,6 @@ impl Account {
         self.store.keep_only(&ids.iter().cloned().collect::<HashSet<_>>())?;
         self.store.clear_meta("inbox-from")?;
         self.store.extend_inbox(&ids, more)?;
-        progress();
         self.store.set_meta("history-id", &position)
     }
 
@@ -531,6 +814,9 @@ mod tests {
             Store::in_memory(),
             Google::new(Endpoints::local(&server.uri())),
             Secrets::Memory(Arc::default()),
+            Ai {
+                base: Some(server.uri()),
+            },
         )
     }
 
@@ -575,6 +861,7 @@ mod tests {
 
     async fn signed_in(server: &MockServer) -> Account {
         on(server, "POST", "/token", token(MODIFY)).await;
+        on(server, "GET", "/gmail/labels", ok(json!({}))).await;
         on(
             server,
             "GET",
@@ -930,5 +1217,218 @@ mod tests {
             pictures,
             HashMap::from([("pic".into(), "data:image/png;base64,aGk=".into())])
         );
+    }
+
+    /// Plays the hidden folder in Google Drive.
+    #[derive(Clone, Default)]
+    struct Folder(Arc<std::sync::Mutex<Option<String>>>);
+
+    impl wiremock::Respond for Folder {
+        fn respond(&self, r: &wiremock::Request) -> ResponseTemplate {
+            let mut file = self.0.lock().unwrap();
+            let sealed = |text: &str| json!({"id": "f", "md5Checksum": hash(text)});
+            match (r.method.as_str(), r.url.path()) {
+                ("GET", "/drive/v3/files") => ok(json!({"files": file.iter().map(|t| sealed(t)).collect::<Vec<_>>()})),
+                ("GET", _) => ResponseTemplate::new(200).set_body_string(file.clone().unwrap()),
+                ("POST", _) => {
+                    *file = Some(String::new());
+                    ok(sealed(""))
+                }
+                _ => {
+                    let text = String::from_utf8(r.body.clone()).unwrap();
+                    *file = Some(text.clone());
+                    ok(sealed(&text))
+                }
+            }
+        }
+    }
+
+    async fn with_drive(server: &MockServer) -> Account {
+        let a = signed_in(server).await;
+        a.store.set_meta("drive", "yes").unwrap();
+        on(server, "GET", "/gmail/history", ok(json!({"historyId": "10"}))).await;
+        a.store.set_meta("history-id", "10").unwrap();
+        a.store.save(&read(thread("a", &["INBOX"]))).unwrap();
+        a
+    }
+
+    fn read(raw: serde_json::Value) -> Thread {
+        mail::read_thread(serde_json::from_value(raw).unwrap(), "me@x.dk", true).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mail_put_off_on_one_computer_is_put_off_on_the_other() {
+        let server = MockServer::start().await;
+        let folder = Folder::default();
+        Mock::given(wiremock::matchers::path_regex("^/(upload/)?drive/"))
+            .respond_with(folder.clone())
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/gmail/labels"))
+            .respond_with(ok(json!({"id": "Label_9", "name": LATER_NAME})))
+            .mount(&server)
+            .await;
+        on(&server, "POST", "/gmail/threads/a/modify", ok(json!({}))).await;
+        on(&server, "GET", "/gmail/threads/a", ok(thread("a", &["Label_9"]))).await;
+        let (mac, pc) = (with_drive(&server).await, with_drive(&server).await);
+        // This one never had the mail.
+        let third = with_drive(&server).await;
+        third.store.keep_only(&HashSet::new()).unwrap();
+
+        let until = store::now() + 100_000;
+        mac.store.set_later("a", Some(until)).unwrap();
+        mac.flush().await.unwrap();
+        for other in [&pc, &third] {
+            other.sync(|| ()).await.unwrap();
+            assert!(inbox(other).is_empty());
+            assert_eq!(other.store.put_off().unwrap()[0].later, Some(until));
+        }
+
+        // Due on both. The Mac brings it back and it is archived there, all before the PC wakes up.
+        pc.store.set_later("a", Some(1)).unwrap();
+        pc.flush().await.unwrap();
+        mac.sync(|| ()).await.unwrap();
+        assert_eq!(inbox(&mac), ["a"]);
+        mac.store.set_label("a", "INBOX", false).unwrap();
+        mac.flush().await.unwrap();
+        pc.store.save(&read(thread("a", &[]))).unwrap();
+        pc.sync(|| ()).await.unwrap();
+        assert!(inbox(&pc).is_empty() && pc.store.put_off().unwrap().is_empty());
+
+        // When nothing changed, nothing is written.
+        let before = folder.0.lock().unwrap().clone();
+        for a in [&mac, &pc, &mac] {
+            a.sync(|| ()).await.unwrap();
+        }
+        assert_eq!(*folder.0.lock().unwrap(), before);
+        assert_eq!(mac.shared().unwrap(), pc.shared().unwrap());
+    }
+
+    #[tokio::test]
+    async fn mail_comes_back_even_when_drive_is_closed() {
+        let server = MockServer::start().await;
+        let a = with_drive(&server).await;
+        let closed = ResponseTemplate::new(403).set_body_string("accessNotConfigured");
+        on(&server, "GET", "/drive/v3/files", closed).await;
+        on(&server, "GET", "/gmail/labels", ok(json!({}))).await;
+        on(&server, "POST", "/gmail/threads/a/modify", ok(json!({}))).await;
+        on(
+            &server,
+            "POST",
+            "/gmail/labels",
+            ok(json!({"id": "Label_9", "name": LATER_NAME})),
+        )
+        .await;
+        a.store.set_later("a", Some(1)).unwrap();
+        a.sync(|| ()).await.unwrap();
+        assert_eq!(inbox(&a), ["a"]);
+        assert!(a.store.pending().unwrap().is_empty());
+        assert!(a.ada().unwrap().not_matched.unwrap().contains("Google Drive API"));
+    }
+
+    #[tokio::test]
+    async fn stars_only_the_newest_message_and_skips_deleted_labels() {
+        let server = MockServer::start().await;
+        let a = with_drive(&server).await;
+        a.store.set_meta("drive", "no").unwrap();
+        Mock::given(path("/gmail/messages/ma/modify"))
+            .and(body_json(json!({"addLabelIds": ["STARRED"]})))
+            .respond_with(ok(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        on(&server, "POST", "/gmail/threads/a/modify", ResponseTemplate::new(400)).await;
+        a.store.set_label("a", "Label_gone", true).unwrap();
+        a.store.set_label("a", "STARRED", true).unwrap();
+        a.flush().await.unwrap();
+        assert!(a.store.pending().unwrap().is_empty());
+    }
+
+    fn answer(text: &str, stop: &str) -> ResponseTemplate {
+        ok(
+            json!({"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "stop_reason": stop,
+            "stop_sequence": null, "content": [{"type": "text", "text": text}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        )
+    }
+
+    #[tokio::test]
+    async fn sorts_only_when_switched_on() {
+        let server = MockServer::start().await;
+        let a = with_drive(&server).await;
+        a.store.set_meta("drive", "no").unwrap();
+        let recent = |id: &str, from: &str| {
+            let mut t = thread(id, &["INBOX"]);
+            t["messages"][0]["internalDate"] = json!(store::now().to_string());
+            t["messages"][0]["payload"]["headers"][0]["value"] = json!(from);
+            read(t)
+        };
+        a.store.save(&recent("good", "Sofie <s@x.dk>")).unwrap();
+        a.store.save(&recent("odd", "Sofie <s@x.dk>")).unwrap();
+        a.store.save(&recent("mine", "Me <me@x.dk>")).unwrap();
+        on(
+            &server,
+            "GET",
+            &format!("/v1/models/{MODEL}"),
+            ok(
+                json!({"id": MODEL, "type": "model", "display_name": "x", "created_at": "2026-01-01T00:00:00Z",
+                "max_input_tokens": 1, "max_tokens": 1, "capabilities": null}),
+            ),
+        )
+        .await;
+        Mock::given(path("/v1/messages"))
+            .and(body_string_contains("good"))
+            .respond_with(answer(r#"{"kind":"reply","line":"Sofie asks for a date"}"#, "end_turn"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .and(body_string_contains("odd"))
+            .respond_with(answer("", "refusal"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        a.set_claude_key(" sk-ant-x ").await.unwrap();
+        a.sort(|| ()).await.unwrap();
+        assert!(a.store.inbox().unwrap().rows.iter().all(|r| r.sorted.is_none()));
+        a.set_sorting(true).unwrap();
+        assert_eq!(a.ada().unwrap().unsorted, 2);
+        a.sort(|| ()).await.unwrap();
+        a.sort(|| ()).await.unwrap();
+        let kinds: HashMap<_, _> = a
+            .store
+            .inbox()
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r.id, r.sorted))
+            .collect();
+        let good = kinds["good"].clone().unwrap();
+        assert_eq!(
+            (good.kind.as_str(), good.line.as_str()),
+            ("reply", "Sofie asks for a date")
+        );
+        // A mail Claude would not sort still counts as needing you.
+        assert_eq!(kinds["odd"].clone().unwrap().kind, "unclear");
+        // Neither older mail nor what you answered last is sent.
+        assert!(kinds["a"].is_none() && kinds["mine"].is_none());
+        let state = a.ada().unwrap();
+        assert!(state.sorts && state.has_key && state.not_sorted.is_none() && state.unsorted == 0);
+    }
+
+    #[tokio::test]
+    async fn says_when_claude_does_not_accept_the_key() {
+        let server = MockServer::start().await;
+        let a = with_drive(&server).await;
+        let no = json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}});
+        Mock::given(wiremock::matchers::path_regex("^/v1/"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(no))
+            .mount(&server)
+            .await;
+        let e = a.set_claude_key("sk-ant-x").await.unwrap_err();
+        assert!(e.to_string().contains("does not accept"), "{e}");
+        assert!(!a.ada().unwrap().has_key);
     }
 }

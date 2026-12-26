@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Conversation as Thread, Message } from './backend';
 import { longDate, shortDate } from './dates';
+import { backOn } from './later';
 import { Files, type OnFile } from './Files';
 import { MessageBody } from './MessageBody';
 
@@ -12,16 +13,23 @@ type Props = {
   problem?: string;
   onRetry(): void;
   /** Where Back leads. */
-  back: 'Inbox' | 'Search';
+  back: 'Today' | 'Inbox' | 'Search';
   onBack(): void;
   onNext(): void;
   onArchive?: () => void;
+  /** The button opens a menu, which needs to know where it is. */
+  onLater(): void;
+  onLabels(): void;
+  onStar(): void;
+  starred: boolean;
+  tags: string[];
+  later: number | null;
   onFile: OnFile;
   onPictures(message: string): Promise<Record<string, string>>;
   onKey(e: KeyboardEvent): void;
 };
 
-export function Conversation({ thread, dark, heldUp, problem, onRetry, back, onBack, onNext, onArchive, onFile, onPictures, onKey }: Props) {
+export function Conversation({ thread, dark, heldUp, problem, onRetry, back, onBack, onNext, onArchive, onLater, onLabels, onStar, starred, tags, later, onFile, onPictures, onKey }: Props) {
   const { messages } = thread;
   const last = messages.length - 1;
   const hasText = (m: Message) => thread.whole || m.html !== null || m.text !== null;
@@ -36,11 +44,15 @@ export function Conversation({ thread, dark, heldUp, problem, onRetry, back, onB
   return (
     <div className="thread">
       <div className="bar">
-        <button className="quiet" onClick={onBack}>{back} <span className="key">{back === 'Inbox' ? 'I' : 'Esc'}</span></button>
+        <button className="quiet" onClick={onBack}>{back} <span className="key">{{ Today: 'T', Inbox: 'I', Search: 'Esc' }[back]}</span></button>
         <button className="quiet" onClick={onNext}>Next <span className="key">J</span></button>
         {onArchive && <button className="quiet" onClick={onArchive}>Archive <span className="key">E</span></button>}
+        <button className="quiet" aria-haspopup="dialog" data-menu="later" onClick={onLater}>{later ? backOn(later) : 'Later'} <span className="key">H</span></button>
+        <button className="quiet" onClick={onStar}>{starred ? 'Remove star' : 'Star'} <span className="key">S</span></button>
+        <button className="quiet" aria-haspopup="dialog" data-menu="labels" onClick={onLabels}>Label <span className="key">L</span></button>
       </div>
       <h1>{thread.subject}</h1>
+      {(starred || tags.length > 0) && <p className="tags">{[...(starred ? ['Starred'] : []), ...tags].map((t) => <span key={t} className="cut tag">{t}</span>)}</p>}
       {messages.map((m, i) => {
         if (folded.includes(m)) {
           return m === folded[0] ? (

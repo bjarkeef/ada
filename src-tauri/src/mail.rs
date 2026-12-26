@@ -3,7 +3,7 @@
 use crate::files;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Deserialize)]
 pub struct GmailThread {
@@ -73,6 +73,9 @@ pub struct Thread {
     pub date: i64,
     pub unread: bool,
     pub in_inbox: bool,
+    pub starred: bool,
+    /// The ids of the labels the person made. Gmail's own have fixed names and are left out.
+    pub labels: Vec<String>,
     /// False while only the names, the subject and the first words are here.
     pub whole: bool,
     pub messages: Vec<Message>,
@@ -338,6 +341,9 @@ pub fn read_thread(raw: GmailThread, me: &str, whole: bool) -> Option<Thread> {
     // Without the first message, its subject is what is left once the marks that replies add are gone.
     let subject = if whole { subject } else { without_reply_marks(subject) }.to_string();
     let unread = shown.iter().any(|m| has(m, "UNREAD"));
+    let starred = shown.iter().any(|m| has(m, "STARRED"));
+    let labels: BTreeSet<_> = shown.iter().flat_map(|m| &m.label_ids).cloned().collect();
+    let labels = labels.into_iter().filter(|l| l.starts_with("Label_")).collect();
     let newest_in_inbox = shown.iter().rposition(|m| has(m, "INBOX"));
 
     let messages: Vec<Message> = shown
@@ -377,6 +383,8 @@ pub fn read_thread(raw: GmailThread, me: &str, whole: bool) -> Option<Thread> {
         date,
         unread,
         in_inbox: newest_in_inbox.is_some(),
+        starred,
+        labels,
         whole,
         messages,
     })

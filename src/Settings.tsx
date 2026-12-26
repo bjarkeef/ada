@@ -1,11 +1,31 @@
 import { useState } from 'react';
-import { failure, type Backend } from './backend';
+import { failure, openLink, type AdaState, type Backend } from './backend';
 import type { Choice, Theme } from './theme';
 import { UpdateButton, type Update } from './update';
 
+const KEYS = 'https://platform.claude.com/settings/keys';
+const DRIVE = 'https://console.cloud.google.com/apis/library/drive.googleapis.com';
+/** Rough costs of sorting 100 ordinary mails, worked out from the prices per token in December 2026. */
+const MODELS = [
+  ['claude-opus-5-6', 'Opus 5.6, best, about $1 per 100 mails'],
+  ['claude-sonnet-5-6', 'Sonnet 5.6, about $0.50 per 100 mails'],
+  ['claude-haiku-5-5', 'Haiku 5.5, cheapest, about $0.05 per 100 mails'],
+];
+
 const THEMES: [Choice, string][] = [['system', 'Same as this computer'], ['dark', 'Dark'], ['light', 'Light']];
 
-export function Settings({ backend, email, theme, update, onLeave }: { backend: Backend; email: string; theme: Theme; update: Update; onLeave?: () => void }) {
+type Props = {
+  backend: Backend;
+  email: string;
+  theme: Theme;
+  update: Update;
+  ada: AdaState | null;
+  /** Reads how Ada is set up again, after a change here. */
+  onAda(): Promise<void>;
+  onLeave?: () => void;
+};
+
+export function Settings({ backend, email, theme, update, ada, onAda, onLeave }: Props) {
   const [asking, setAsking] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [note, setNote] = useState('');
@@ -44,6 +64,7 @@ export function Settings({ backend, email, theme, update, onLeave }: { backend: 
         )}
       </div>
       {note && <p role="alert" className="alert">{note}</p>}
+      {ada && <Sorting backend={backend} ada={ada} onAda={onAda} />}
       <h2>Appearance</h2>
       <div className="card group">
         <label className="setting">
@@ -56,7 +77,7 @@ export function Settings({ backend, email, theme, update, onLeave }: { backend: 
       <h2>Privacy</h2>
       <div className="card group">
         <div className="setting"><span>Your mail</span><span className="value">On this computer and in Gmail</span></div>
-        <div className="setting"><span>Sent to an AI</span><span className="value">Nothing</span></div>
+        <div className="setting"><span>Sent to an AI</span><span className="value">{ada?.sorts && !backend.sample ? 'New mail, to Claude' : 'Nothing'}</span></div>
       </div>
       {update.version && (
         <>
@@ -77,5 +98,98 @@ export function Settings({ backend, email, theme, update, onLeave }: { backend: 
         </>
       )}
     </div>
+  );
+}
+
+/** What Ada may do with new mail, and how it stays the same on every computer. */
+function Sorting({ backend, ada, onAda }: { backend: Backend; ada: AdaState; onAda(): Promise<void> }) {
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState('');
+  const [note, setNote] = useState('');
+  const run = async (what: string, change: () => Promise<void>) => {
+    setBusy(what);
+    setNote('');
+    try {
+      await change();
+      setKey('');
+    } catch (e) {
+      const f = failure(e);
+      if (f.kind !== 'cancelled') setNote(f.message);
+    }
+    await onAda();
+    setBusy('');
+  };
+  const model = MODELS.some(([id]) => id === ada.model) ? MODELS : [[ada.model, ada.model], ...MODELS];
+  return (
+    <>
+      <h2>Ada</h2>
+      <div className="card group">
+        <div className="setting">
+          <span id="sorts">Sort new mail</span>
+          <button className="sw" role="switch" aria-checked={ada.sorts} aria-labelledby="sorts" disabled={!!busy} onClick={() => void run('sort', () => backend.setSorting(!ada.sorts))} />
+        </div>
+        {!backend.sample && (
+          <>
+            {ada.hasKey ? (
+              <div className="setting">
+                <span>Claude key</span>
+                <span className="line">
+                  <span className="value">Kept on this computer</span>
+                  <button className="quiet" disabled={!!busy} onClick={() => void run('key', () => backend.setClaudeKey(''))}>Remove</button>
+                </span>
+              </div>
+            ) : (
+              <form
+                className="setting"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (key.trim() && !busy) void run('key', () => backend.setClaudeKey(key));
+                }}
+              >
+                <input type="password" aria-label="Claude key" placeholder="Claude key" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" />
+                {key.trim() ? (
+                  <button className="quiet" disabled={!!busy}>{busy === 'key' ? 'Checking' : 'Save'}</button>
+                ) : (
+                  <button type="button" className="quiet" onClick={() => openLink(KEYS)}>Get a key</button>
+                )}
+              </form>
+            )}
+            <label className="setting">
+              <span>Model</span>
+              <select value={ada.model} disabled={!!busy} onChange={(e) => void run('model', () => backend.setModel(e.target.value))}>
+                {model.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+          </>
+        )}
+      </div>
+      {(note || ada.notSorted) && <p role="alert" className="alert">{note || ada.notSorted}</p>}
+      <p className="note">
+        {backend.sample
+          ? 'The sample mail is already sorted, and nothing is sent. With your own mail, Claude does the sorting.'
+          : 'While this is on, Ada sends new inbox mail to Anthropic, the company behind Claude: who it is from and to, the subject, the names of attached files, whether you wrote before, and the text of the newest message. It starts with the last 7 days. Anthropic keeps what it gets from Opus 5.6 for 30 days and does not train on it without your permission. The costs are estimates and go on the bill for your key.'}
+      </p>
+      {!backend.sample && (
+        <>
+          <h2>Your other computers</h2>
+          <div className="card group">
+            <div className="setting">
+              <span>Keep Later and these settings alike</span>
+              {ada.matches ? (
+                ada.notMatched ? <button className="quiet" onClick={() => openLink(DRIVE)}>Open Google</button> : <span className="value">On</span>
+              ) : (
+                <button className="quiet" disabled={!!busy} onClick={() => void run('google', () => backend.signIn(null))}>{busy === 'google' ? 'Finish in your browser' : 'Sign in again'}</button>
+              )}
+            </div>
+          </div>
+          {ada.matches && ada.notMatched && <p role="alert" className="alert">{ada.notMatched}</p>}
+          <p className="note">
+            {ada.matches
+              ? 'Ada keeps this in a hidden file of its own in your Google Drive. It cannot see your other files. The Claude key stays on this computer.'
+              : 'Ada needs your permission to keep a hidden file of its own in your Google Drive. It cannot see your other files.'}
+          </p>
+        </>
+      )}
+    </>
   );
 }

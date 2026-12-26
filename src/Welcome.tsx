@@ -4,7 +4,7 @@ import { failure, gmail, openLink } from './backend';
 import { UpdateButton, type Update } from './update';
 
 const KEY_PAGE = 'https://console.cloud.google.com/auth/overview/personal';
-const API_PAGE = 'https://console.cloud.google.com/apis/library/gmail.googleapis.com';
+const API_PAGE = 'https://console.cloud.google.com/flows/enableapi?apiid=gmail.googleapis.com,drive.googleapis.com';
 
 /** Reads the file Google hands out for a desktop key. */
 export function readKey(text: string): { id: string; secret: string } | null {
@@ -66,8 +66,8 @@ export function Welcome({ onSignedIn, onSample, update }: { onSignedIn(): void; 
           </li>
           <li>
             <div>
-              <b>Turn on Gmail for it</b>
-              <p>Choose the same project at the top of the page, then press Enable.</p>
+              <b>Turn on Gmail and Google Drive for it</b>
+              <p>Choose the same project, then press Enable. Ada uses Drive only for a hidden file of its own, which keeps your computers alike.</p>
             </div>
             <button className="quiet" onClick={() => openLink(API_PAGE)}>Open Google</button>
           </li>

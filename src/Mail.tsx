@@ -1,28 +1,45 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdaFace } from './Ada';
-import { failure, type Backend, type Conversation as Thread, type Failure, type Row, type Rows } from './backend';
+import { failure, type AdaState, type Backend, type Conversation as Thread, type Failure, type Label, type Row } from './backend';
 import { Conversation } from './Conversation';
 import { clock } from './dates';
 import type { OnFile } from './Files';
-import { Inbox, type Older } from './Inbox';
+import { Inbox, type Filter, type Older } from './Inbox';
+import { dayName } from './later';
+import { LabelMenu, LaterMenu, type Anchor } from './Menu';
 import { SEARCH_KEY, SearchBox, useHeldUp, useSearch, type Action } from './Search';
 import { Settings } from './Settings';
+import { groups, needsYou } from './sorting';
 import type { Theme } from './theme';
+import { Today } from './Today';
 import { UpdateButton, type Update } from './update';
 
-/** `trail` holds the search results a conversation was opened from, which J and K then go through. */
-type Screen = { at: 'inbox' } | { at: 'thread'; thread: Thread; row: Row; trail: Row[] | null; problem?: string } | { at: 'settings' };
-type Toast = { text: string; undo?: string; show?: () => void };
+/** Today is only there while Ada sorts. Without it, the inbox takes its place. */
+type List = 'today' | 'inbox';
+/** `from` is the list Back leads to. `trail` holds the search results a conversation was opened from, which J and K then go through. */
+type Screen = { at: List } | { at: 'thread'; thread: Thread; row: Row; from: List; trail: Row[] | null; problem?: string } | { at: 'settings' };
+/** What can be done to mail that takes it out of a list, or brings it back. */
+type Take = { to: 'archive' } | { to: 'later'; until: number } | { to: 'inbox' };
+/** How the rows were before, and what was done to them. */
+type Undo = { rows: Row[]; take: Take; from: List };
+type Toast = { text: string; undo?: Undo; show?: () => void };
 
 const EVERY = 60_000;
 
 export function Mail({ backend, email, theme, update, onLeave }: { backend: Backend; email: string; theme: Theme; update: Update; onLeave?: () => void }) {
   const [rows, setRows] = useState<Row[] | null>(null);
+  const [putOff, setPutOff] = useState<Row[]>([]);
+  const [labels, setLabels] = useState<Label[]>([]);
+  const [ada, setAda] = useState<AdaState | null>(null);
   const [more, setMore] = useState(false);
   const [older, setOlder] = useState<Older>('ready');
   const [searching, setSearching] = useState(false);
   const search = useSearch(backend);
-  const [screen, setScreen] = useState<Screen>({ at: 'inbox' });
+  const [screen, setScreen] = useState<Screen>({ at: 'today' });
+  const [filter, setFilter] = useState<Filter>('all');
+  /** The group in Today whose mails show. */
+  const [group, setGroup] = useState('');
+  const [menu, setMenu] = useState<{ kind: 'later' | 'labels'; id: string; anchor: Anchor } | null>(null);
   const heldUp = useHeldUp(backend, older === 'busy' || (screen.at === 'thread' && !screen.thread.whole && !screen.problem));
   /** The highlighted conversation. Kept by id, because mail that arrives moves the lines. */
   const [selected, setSelected] = useState('');
@@ -36,13 +53,11 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
   const [syncing, setSyncing] = useState(false);
   const [synced, setSynced] = useState<number | null>(null);
   const [problem, setProblem] = useState<Failure | null>(null);
+  /** Goes up each time mail is taken off a list by hand. */
   const [cleared, setCleared] = useState(0);
+  /** What left the inbox by hand since the window opened. */
+  const [done, setDone] = useState({ archive: 0, later: 0 });
   const busy = useRef(false);
-
-  const show = useCallback((inbox: Rows) => {
-    setRows(inbox.rows);
-    setMore(inbox.more);
-  }, []);
 
   // News can come many times a second while mail is fetched. Asking again only after the last answer keeps up with it.
   const loading = useRef<'no' | 'yes' | 'again'>('no');
@@ -54,13 +69,18 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     do {
       loading.current = 'yes';
       try {
-        show(await backend.inbox());
+        const [inbox, later, names, state] = await Promise.all([backend.inbox(), backend.putOff(), backend.labels(), backend.adaState()]);
+        setRows(inbox.rows);
+        setMore(inbox.more);
+        setPutOff(later);
+        setLabels(names);
+        setAda(state);
       } catch (e) {
         setProblem(failure(e));
       }
     } while ((loading.current as string) === 'again');
     loading.current = 'no';
-  }, [backend, show]);
+  }, [backend]);
 
   const sync = useCallback(async () => {
     if (busy.current) return;
@@ -100,7 +120,19 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     return () => clearTimeout(t);
   }, [toast]);
 
-  const list = rows ?? [];
+  const sorts = !!ada?.sorts;
+  const inbox = rows ?? [];
+  const needs = sorts ? inbox.filter(needsYou) : [];
+  const rest = groups(inbox);
+  const home = (to: List): List => (sorts ? to : 'inbox');
+  const origin: List = home(screen.at === 'thread' ? screen.from : screen.at === 'settings' ? 'today' : screen.at);
+  /** What J and K go through. */
+  const list =
+    origin === 'today' ? [...needs, ...(rest.find((g) => g.kind === group)?.rows ?? [])]
+      : filter === 'needs' && sorts ? needs
+        : filter === 'starred' ? inbox.filter((r) => r.starred)
+          : filter === 'later' ? putOff
+            : inbox;
   const at = list.findIndex((r) => r.id === selected);
   // When it is gone, the line that took its place is next.
   const current = at >= 0 ? at : Math.min(place.current, Math.max(0, list.length - 1));
@@ -129,6 +161,14 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     visit.current++;
     setScreen(to);
   };
+  const startAtTop = () => {
+    setSelected('');
+    place.current = 0;
+  };
+  const goTo = (to: List) => {
+    if (home(to) !== origin) startAtTop();
+    go({ at: to });
+  };
 
   /** Shows what is on this computer at once and the full text when it comes. `otherwise` runs when there is nothing to show. */
   const open = async (row: Row | undefined, trail: Row[] | null = null, otherwise?: (problem: string) => void) => {
@@ -138,11 +178,10 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     const show = (thread: Thread, problem?: string) => {
       // The row and the trail may have changed since, by an undo.
       const again = shown;
-      setScreen((s) => (again && s.at === 'thread' ? { ...s, thread, problem } : { at: 'thread', thread, row, trail, problem }));
+      setScreen((s) => (again && s.at === 'thread' ? { ...s, thread, problem } : { at: 'thread', thread, row, from: origin, trail, problem }));
       shown = true;
       if (!thread.whole || !thread.unread) return;
-      setRows((now) => now?.map((r) => (r.id === row.id ? { ...r, unread: false } : r)) ?? now);
-      search.change(row.id, { unread: false });
+      patch(row.id, { unread: false });
       void backend.markRead(row.id).catch((e) => setProblem(failure(e)));
     };
     let thread: Thread | null = null;
@@ -166,7 +205,7 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     if (thread) {
       if (!complete) show(thread, thread.whole ? undefined : problem);
     } else {
-      if (shown) go({ at: 'inbox' });
+      if (shown) go({ at: origin });
       if (otherwise) otherwise(problem);
       else {
         setToast({ text: problem });
@@ -185,63 +224,109 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     openSearch();
   };
   const back = () => {
-    go({ at: 'inbox' });
+    go({ at: origin });
     if (screen.at === 'thread' && screen.trail) openSearch();
   };
 
-  /** Notes in the search results and the open conversation whether something is in the inbox. */
-  const placeInInbox = (id: string, inInbox: boolean) => {
-    const apply = (r: Row) => (r.id === id ? { ...r, inInbox } : r);
-    search.change(id, { inInbox });
+  /** Notes a change everywhere a conversation shows. */
+  const patch = (id: string, to: Partial<Row>) => {
+    const apply = (r: Row) => (r.id === id ? { ...r, ...to } : r);
+    setRows((now) => now && now.map(apply));
+    setPutOff((now) => now.map(apply));
+    search.change(id, to);
     setScreen((s) => (s.at === 'thread' ? { ...s, row: apply(s.row), trail: s.trail && s.trail.map(apply) } : s));
-    return apply;
   };
 
-  /** `select` leaves the list where it is when the pointer does the archiving. */
-  const archive = async (id: string, select = moveTo) => {
-    const at = list.findIndex((r) => r.id === id);
-    const rest = list.filter((r) => r.id !== id);
-    if (at >= 0) {
-      setRows(rest);
-      select(rest[Math.min(at, rest.length - 1)]?.id ?? '');
-      setCleared((n) => n + 1);
-    }
-    const apply = placeInInbox(id, false);
-    setToast({ text: 'Archived.', undo: id });
-    if (screen.at === 'thread') {
-      const trail = screen.trail && screen.trail.map(apply);
-      const next = trail ? trail[trail.findIndex((r) => r.id === id) + 1] : rest[Math.min(Math.max(0, at), rest.length - 1)];
-      if (next) void open(next, trail, back);
-      else back();
-    }
+  /** Shows a change at once and takes it back if it cannot be saved. */
+  const change = async (row: Row, to: Partial<Row>, save: () => Promise<void>) => {
+    patch(row.id, to);
     try {
-      await backend.setArchived(id, true);
+      await save();
+    } catch (e) {
+      setToast({ text: failure(e).message });
+      patch(row.id, row);
+      void load();
+    }
+  };
+
+  const count = (rows: Row[], take: Take, by: 1 | -1) => {
+    if (take.to === 'inbox') return;
+    const n = rows.filter((r) => r.inInbox).length * by;
+    setDone((d) => ({ ...d, [take.to]: Math.max(0, d[take.to] + n) }));
+  };
+
+  /**
+   * Archives mail, puts it off or brings it back, and moves on to the next one. `select` leaves the list where it is
+   * when the pointer did it.
+   */
+  const takeAway = async (taken: Row[], take: Take, select = moveTo) => {
+    const until = take.to === 'later' ? take.until : null;
+    const now = Date.now();
+    const to: Partial<Row> = { inInbox: take.to === 'inbox', later: until, ...(take.to === 'inbox' ? { back: now } : {}) };
+    const ids = new Set(taken.map((r) => r.id));
+    const stays = (r: Row) => !ids.has(r.id);
+    const changed = taken.map((r) => ({ ...r, ...to }));
+    taken.forEach((r) => patch(r.id, to));
+    setRows((all) => all && [...(take.to === 'inbox' ? changed : []), ...all.filter(stays)]);
+    setPutOff((all) => [...all.filter(stays), ...(until ? changed : [])].sort((a, b) => a.later! - b.later!));
+    count(taken, take, 1);
+    setToast({
+      text: until ? `Comes back ${dayName(until)}.` : take.to === 'inbox' ? 'Back in your inbox.' : taken.length > 1 ? `${taken.length} archived.` : 'Archived.',
+      undo: { rows: taken, take, from: origin },
+    });
+
+    // Putting it off to another day keeps it in the list of what is put off.
+    const same = !!until && list === putOff;
+    const at = list.findIndex((r) => ids.has(r.id));
+    const left = same ? list : list.filter(stays);
+    const next = left[Math.min(Math.max(0, at), left.length - 1)];
+    if (at >= 0) select(next?.id ?? '');
+    setCleared((n) => n + 1);
+    // Nothing needs you any more, so show that instead of going on to the rest.
+    const over = needs.length > 0 && !needs.some(stays) && (origin === 'today' || filter === 'needs');
+    if (screen.at === 'thread' && !same) {
+      const trail = screen.trail && screen.trail.map((r) => (stays(r) ? r : { ...r, ...to }));
+      const then = trail ? trail[trail.findIndex((r) => ids.has(r.id)) + 1] : over ? undefined : next;
+      if (then) void open(then, trail, back);
+      else if (over && !trail) goTo('today');
+      else back();
+    } else if (over && screen.at !== 'settings') goTo('today');
+
+    try {
+      for (const { id } of taken) {
+        if (take.to === 'archive') await backend.setArchived(id, true);
+        else if (take.to === 'later') await backend.setLater(id, take.until);
+        else await backend.bringBack(id, now);
+      }
     } catch (e) {
       setProblem(failure(e));
-      setToast({ text: 'That could not be archived.' });
-      placeInInbox(id, true);
+      setToast({ text: 'That could not be saved.' });
+      count(taken, take, -1);
+      taken.forEach((r) => patch(r.id, r));
       void load();
     }
   };
 
   const undo = async () => {
-    const id = toast?.undo;
-    if (!id) return;
+    const last = toast?.undo;
+    if (!last) return;
     setToast(null);
     try {
-      await backend.setArchived(id, false);
-      placeInInbox(id, true);
-      const now = await backend.inbox();
-      show(now);
-      const at = now.rows.findIndex((r) => r.id === id);
-      if (at >= 0) {
-        moveTo(id);
-        setCleared((n) => Math.max(0, n - 1));
+      for (const r of last.rows) {
+        if (r.later) await backend.setLater(r.id, r.later);
+        else if (!r.inInbox) await backend.setArchived(r.id, true);
+        else if (last.take.to === 'archive') await backend.setArchived(r.id, false);
+        else if (r.back) await backend.bringBack(r.id, r.back);
+        else await backend.setLater(r.id, null);
+        patch(r.id, r);
       }
+      count(last.rows, last.take, -1);
+      await load();
+      moveTo(last.rows[0].id);
     } catch (e) {
       setProblem(failure(e));
     }
-    if (screen.at !== 'thread' || !screen.trail) go({ at: 'inbox' });
+    if (screen.at !== 'thread' || !screen.trail) go({ at: last.from });
   };
 
   const onFile: OnFile = async (message, file, opening) => {
@@ -269,20 +354,64 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     } else moveTo(through[to].id);
   };
 
-  const canArchive = screen.at === 'thread' ? screen.row.inInbox || list.some((r) => r.id === screen.thread.id) : screen.at === 'inbox' && !!list[current];
+  /** The conversation that the shortcuts and menus are about. */
+  const subject = screen.at === 'thread' ? screen.row : screen.at === 'settings' ? undefined : list[current];
+  const canArchive = !!subject && (subject.inInbox || !!subject.later);
   const archiveThis = () => {
-    if (canArchive) void archive(screen.at === 'thread' ? screen.thread.id : list[current].id);
+    if (canArchive) void takeAway([subject], { to: 'archive' });
   };
+  const star = () => {
+    if (subject) void change(subject, { starred: !subject.starred }, () => backend.setStarred(subject.id, !subject.starred));
+  };
+  const openMenu = (kind: 'later' | 'labels', row = subject) => {
+    if (!row) return;
+    const at = document.querySelector(screen.at === 'thread' ? `[data-menu=${kind}]` : `[data-row="${CSS.escape(row.id)}"]`)?.getBoundingClientRect();
+    setMenu({ kind, id: row.id, anchor: at ? { top: at.top, bottom: at.bottom, right: screen.at === 'thread' ? at.left + 360 : at.right } : null });
+  };
+  const menuRow = menu && (subject?.id === menu.id ? subject : [...inbox, ...putOff].find((r) => r.id === menu.id));
+  const flip = (row: Row, label: string, on: boolean) =>
+    change(row, { labels: on ? [...row.labels, label] : row.labels.filter((l) => l !== label) }, () => backend.setLabel(row.id, label, on));
+  const makeLabel = async (row: Row, name: string) => {
+    try {
+      const label = await backend.makeLabel(name);
+      setLabels((all) => [...all.filter((l) => l.id !== label.id), label]);
+      await flip(row, label.id, true);
+    } catch (e) {
+      const f = failure(e);
+      setToast({ text: f.kind === 'offline' ? 'New labels can only be made while you are online.' : f.message });
+    }
+  };
+  const resort = (row: Row) => {
+    const kind = needsYou(row) ? 'other' : 'mine';
+    void change(row, { sorted: { kind, line: row.sorted?.line ?? '' } }, () => backend.resort(row.id, kind));
+  };
+
+  const which = screen.at === 'thread' ? 'this conversation' : 'the selected conversation';
   const actions: Action[] = [
-    ...(canArchive ? [{ name: screen.at === 'thread' ? 'Archive this conversation' : 'Archive the selected conversation', key: 'E', run: archiveThis }] : []),
-    ...(toast?.undo ? [{ name: 'Undo the last archive', key: 'Z', run: () => void undo() }] : []),
-    ...(screen.at !== 'inbox' ? [{ name: 'Inbox', key: 'I', run: () => go({ at: 'inbox' }) }] : []),
+    ...(canArchive ? [{ name: `Archive ${which}`, key: 'E', run: archiveThis }] : []),
+    ...(subject ? [
+      { name: `Later for ${which}`, key: 'H', run: () => openMenu('later') },
+      { name: subject.starred ? `Remove the star from ${which}` : `Star ${which}`, key: 'S', run: star },
+      { name: `Label ${which}`, key: 'L', run: () => openMenu('labels') },
+    ] : []),
+    ...(sorts && subject?.inInbox ? [{ name: needsYou(subject) ? 'Move out of Needs you' : 'Move to Needs you', run: () => resort(subject) }] : []),
+    ...(toast?.undo ? [{ name: 'Undo the last change', key: 'Z', run: () => void undo() }] : []),
+    ...(sorts && screen.at !== 'today' ? [{ name: 'Today', key: 'T', run: () => goTo('today') }] : []),
+    ...(screen.at === 'thread' || screen.at === 'settings' || origin !== 'inbox' ? [{ name: 'Inbox', key: 'I', run: () => goTo('inbox') }] : []),
+    {
+      name: 'Show starred mail',
+      run: () => {
+        search.type('is:starred');
+        setSearching(true);
+      },
+    },
     ...(screen.at !== 'settings' ? [{ name: 'Settings', run: () => go({ at: 'settings' }) }] : []),
     ...(backend.sample ? [] : [{ name: 'Check for new mail', run: () => void sync() }]),
     ...(update.ready && !update.busy ? [{ name: 'Restart to update', run: update.install }] : []),
   ];
 
   const keys = (e: KeyboardEvent) => {
+    if (menu) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (!searching) openSearch();
@@ -293,7 +422,8 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     if (e.ctrlKey || e.metaKey || e.altKey || el?.closest('input, textarea, select')) return;
     const run: Record<string, (() => void) | undefined> = {
       z: () => void undo(),
-      i: () => go({ at: 'inbox' }),
+      t: sorts ? () => goTo('today') : undefined,
+      i: () => goTo('inbox'),
       Escape: back,
       '/': openSearch,
       ...(screen.at === 'settings'
@@ -301,13 +431,18 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
         : {
             j: () => step(1),
             k: () => step(-1),
-            ArrowDown: screen.at === 'inbox' ? () => step(1) : undefined,
-            ArrowUp: screen.at === 'inbox' ? () => step(-1) : undefined,
+            ArrowDown: screen.at !== 'thread' ? () => step(1) : undefined,
+            ArrowUp: screen.at !== 'thread' ? () => step(-1) : undefined,
             e: () => {
               if (!e.repeat) archiveThis();
             },
+            h: () => openMenu('later'),
+            l: () => openMenu('labels'),
+            s: () => {
+              if (!e.repeat) star();
+            },
             // A focused button handles Enter by itself.
-            Enter: screen.at === 'inbox' && !el?.closest('button') ? () => void open(list[current]) : undefined,
+            Enter: screen.at !== 'thread' && !el?.closest('button') ? () => void open(list[current]) : undefined,
           }),
     };
     const action = run[e.key.length === 1 ? e.key.toLowerCase() : e.key];
@@ -333,7 +468,18 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     }
   };
 
-  const unread = list.filter((r) => r.unread).length;
+  const unread = inbox.filter((r) => r.unread).length;
+  const parts = [done.archive && `${done.archive} archived`, done.later && `${done.later} put off`].filter(Boolean);
+  const recap = parts.length ? `${parts.join(' and ')} since you opened Ada.` : '';
+  const onList = {
+    onSelect: (r: Row) => setSelected(r.id),
+    onOpen: (r: Row) => void open(r),
+    onArchive: (r: Row) => void takeAway([r], { to: 'archive' }, setSelected),
+    onLater: (r: Row) => {
+      setSelected(r.id);
+      openMenu('later', r);
+    },
+  };
   const state = backend.sample
     ? 'Nothing here is real or sent.'
     : problem?.kind === 'offline'
@@ -348,7 +494,12 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
     <div className="shell">
       <nav aria-label="Main">
         <span className="brand"><AdaFace size={26} mood={syncing && !synced && !backend.sample ? 'thinking' : 'calm'} />Ada</span>
-        <button className="r" aria-current={screen.at !== 'settings'} onClick={() => go({ at: 'inbox' })}>
+        {sorts && (
+          <button className="r" aria-current={screen.at !== 'settings' && origin === 'today'} onClick={() => goTo('today')}>
+            Today<span className="count">{needs.length || ''}</span>
+          </button>
+        )}
+        <button className="r" aria-current={screen.at !== 'settings' && origin === 'inbox'} onClick={() => goTo('inbox')}>
           Inbox<span className="count">{unread || ''}</span>
         </button>
         <button className="r" aria-haspopup="dialog" onClick={openSearch}>Search<span className="key">{SEARCH_KEY}</span></button>
@@ -370,21 +521,41 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
         {update.failed && update.ready && screen.at !== 'settings' && (
           <div className="card notice" role="alert">{update.note}</div>
         )}
-        {screen.at === 'inbox' && (
+        {rows && ada && screen.at !== 'thread' && screen.at !== 'settings' && (origin === 'today' ? (
+          <Today
+            needs={needs}
+            groups={rest}
+            ada={ada}
+            open={group}
+            onGroup={setGroup}
+            onArchiveAll={(all) => void takeAway(all, { to: 'archive' }, setSelected)}
+            selected={current}
+            moved={moved}
+            ready={!!synced || !!problem}
+            recap={recap}
+            {...onList}
+          />
+        ) : (
           <Inbox
-            rows={rows}
+            rows={list}
+            filter={filter === 'needs' && !sorts ? 'all' : filter}
+            onFilter={(to) => {
+              startAtTop();
+              setFilter(to);
+            }}
+            sorts={sorts}
+            labels={labels}
             waiting={!synced && !problem}
             older={more ? older : null}
             heldUp={heldUp}
             selected={current}
             moved={moved}
             cleared={cleared}
-            onSelect={(i) => setSelected(list[i].id)}
-            onOpen={(r) => void open(r)}
-            onArchive={(r) => void archive(r.id, setSelected)}
+            recap={recap}
             onOlder={() => void getOlder()}
+            {...onList}
           />
-        )}
+        ))}
         {screen.at === 'thread' && (
           <Conversation
             key={screen.thread.id}
@@ -393,19 +564,54 @@ export function Mail({ backend, email, theme, update, onLeave }: { backend: Back
             heldUp={heldUp}
             problem={screen.problem}
             onRetry={() => void open(screen.row, screen.trail)}
-            back={screen.trail ? 'Search' : 'Inbox'}
+            back={screen.trail ? 'Search' : origin === 'today' ? 'Today' : 'Inbox'}
             onBack={back}
             onNext={() => step(1)}
             onArchive={canArchive ? archiveThis : undefined}
+            onLater={() => openMenu('later')}
+            onLabels={() => openMenu('labels')}
+            onStar={star}
+            starred={screen.row.starred}
+            tags={labels.filter((l) => screen.row.labels.includes(l.id)).map((l) => l.name)}
+            later={screen.row.later}
             onFile={onFile}
             onPictures={backend.pictures}
             onKey={onKey}
           />
         )}
-        {screen.at === 'settings' && <Settings backend={backend} email={email} theme={theme} update={update} onLeave={onLeave} />}
+        {screen.at === 'settings' && <Settings backend={backend} email={email} theme={theme} update={update} ada={ada} onAda={load} onLeave={onLeave} />}
       </main>
       {searching && (
         <SearchBox search={search} actions={actions} onOpen={(r) => void open(r, search.rows, notFound)} onClose={() => setSearching(false)} />
+      )}
+      {menu?.kind === 'later' && menuRow && (
+        <LaterMenu
+          sender={menuRow.sender}
+          anchor={menu.anchor}
+          onPick={(until) => {
+            setMenu(null);
+            void takeAway([menuRow], { to: 'later', until });
+          }}
+          onBack={
+            menuRow.later
+              ? () => {
+                  setMenu(null);
+                  void takeAway([menuRow], { to: 'inbox' });
+                }
+              : undefined
+          }
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {menu?.kind === 'labels' && menuRow && (
+        <LabelMenu
+          labels={labels}
+          on={menuRow.labels}
+          anchor={menu.anchor}
+          onFlip={(label, on) => void flip(menuRow, label.id, on)}
+          onMake={(name) => void makeLabel(menuRow, name)}
+          onClose={() => setMenu(null)}
+        />
       )}
       {toast && (
         <div className="toast" role="status">

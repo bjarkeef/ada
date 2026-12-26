@@ -1,12 +1,34 @@
 import { memo, useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
-import type { Row } from './backend';
+import type { Label, Row } from './backend';
 import { shortDate } from './dates';
 import { Done } from './Done';
+import { backOn } from './later';
 
 export type Older = 'ready' | 'busy' | 'failed';
 
-type Props = {
+/** What can be done with a line, in any list. */
+export type RowActions = {
+  onSelect(row: Row): void;
+  onOpen(row: Row): void;
+  onArchive(row: Row): void;
+  onLater(row: Row): void;
+};
+
+export type Filter = 'all' | 'needs' | 'starred' | 'later';
+const FILTERS: [Filter, string, string][] = [
+  ['all', 'All', ''],
+  ['needs', 'Needs you', 'Nothing needs you right now.'],
+  ['starred', 'Starred', 'Nothing in your inbox has a star. Press S to add one.'],
+  ['later', 'Later', 'Nothing is put off. Press H on a mail to have it come back another day.'],
+];
+
+type Props = RowActions & {
   rows: Row[] | null;
+  filter: Filter;
+  onFilter(to: Filter): void;
+  /** Whether Ada sorts, so that there is something to filter by. */
+  sorts: boolean;
+  labels: Label[];
   /** True until Gmail has answered once, so an empty list is not mistaken for a clear inbox. */
   waiting: boolean;
   /** Set while Gmail has older mail than the list shows. */
@@ -15,33 +37,50 @@ type Props = {
   selected: number;
   /** Goes up each time the person moves the highlight, which brings it into view. */
   moved: number;
+  /** Goes up each time the person takes mail off the list. */
   cleared: number;
-  onSelect(i: number): void;
-  onOpen(row: Row): void;
-  onArchive(row: Row): void;
+  recap: string;
   onOlder(): void;
 };
 
-export function Inbox({ rows, waiting, older, heldUp, selected, moved, cleared, onSelect, onOpen, onArchive, onOlder }: Props) {
-  const list = useRef<HTMLDivElement>(null);
-  const latest = useRef({ onSelect, onOpen, onArchive });
-  latest.current = { onSelect, onOpen, onArchive };
-  useSteadyLines(list, selected, cleared, onSelect);
-  useEffect(() => {
-    list.current?.children[selected]?.scrollIntoView({ block: 'nearest' });
-    // Mail that arrives also changes `selected`, and must not scroll.
-  }, [moved]);
-
+export function Inbox({ rows, filter, onFilter, sorts, labels, waiting, older, heldUp, selected, moved, cleared, recap, onOlder, ...actions }: Props) {
   if (!rows) return null;
-  if (!rows.length && !older && !waiting) return <Done cleared={cleared} />;
+  const all = filter === 'all';
+  const over = all && !rows.length && !older && !waiting;
   return (
     <div className="wide steady">
-      <h1 className="title">Inbox</h1>
-      {!rows.length && !older && <p className="empty">Getting your newest conversations.</p>}
-      <div ref={list}>
-        {rows.map((row, i) => <Line key={row.id} row={row} i={i} on={i === selected} latest={latest} />)}
-      </div>
-      {older && <End state={older} heldUp={heldUp} length={rows.length} onOlder={onOlder} />}
+      <header className="title">
+        <h1>Inbox</h1>
+        {FILTERS.filter(([f]) => f !== 'needs' || sorts).map(([f, name]) => (
+          <button key={f} className="r filter" aria-pressed={f === filter} onClick={() => onFilter(f)}>{name}</button>
+        ))}
+      </header>
+      {over && <Done title="Your inbox is clear" text={recap || 'Nothing is waiting for you.'} />}
+      {!rows.length && !over && (!all || !older) && <p className="empty">{all ? 'Getting your newest conversations.' : FILTERS.find(([f]) => f === filter)![2]}</p>}
+      <Lines key={filter} rows={rows} labels={labels} selected={selected} moved={moved} cleared={cleared} actions={actions} />
+      {older && all && <End state={older} heldUp={heldUp} length={rows.length} onOlder={onOlder} />}
+    </div>
+  );
+}
+
+const NO_TAGS: string[] = [];
+
+type LinesProps = { rows: Row[]; labels: Label[]; selected: number; moved: number; cleared: number; actions: RowActions };
+
+function Lines({ rows, labels, selected, moved, cleared, actions }: LinesProps) {
+  const list = useRef<HTMLDivElement>(null);
+  const latest = useRef(actions);
+  latest.current = actions;
+  useSteadyLines(list, selected, cleared, (i) => rows[i] && actions.onSelect(rows[i]));
+  useEffect(() => {
+    if (moved) list.current?.children[selected]?.scrollIntoView({ block: 'nearest' });
+    // Mail that arrives also changes `selected`, and must not scroll.
+  }, [moved]);
+  return (
+    <div ref={list}>
+      {rows.map((row, i) => (
+        <Line key={row.id} row={row} on={i === selected} latest={latest} tags={row.labels.length ? labels.filter((l) => row.labels.includes(l.id)).map((l) => l.name) : NO_TAGS} />
+      ))}
     </div>
   );
 }
@@ -99,33 +138,45 @@ function useSteadyLines(list: RefObject<HTMLDivElement | null>, selected: number
   });
 }
 
-type LineProps = { row: Row; i: number; on: boolean; latest: { current: Pick<Props, 'onSelect' | 'onOpen' | 'onArchive'> } };
+/** What shows at the end of a line while it is highlighted. */
+export function Acts({ row, latest }: { row: Row; latest: { current: RowActions } }) {
+  return (
+    <span className="acts">
+      <button tabIndex={-1} onClick={() => latest.current.onLater(row)}>Later <span className="key">H</span></button>
+      <button tabIndex={-1} onClick={() => latest.current.onArchive(row)}>Archive <span className="key">E</span></button>
+    </span>
+  );
+}
+
+type LineProps = { row: Row; on: boolean; latest: { current: RowActions }; tags: string[] };
 
 /** Kept apart so that moving through a long list only redraws the two lines that change. */
-const Line = memo(
-  function Line({ row, i, on, latest }: LineProps) {
+export const Line = memo(
+  function Line({ row, on, latest, tags }: LineProps) {
     return (
       <div
         className="row"
+        data-row={row.id}
         data-on={on}
         // Only a real move selects, so rows sliding under a still pointer do not steal the selection.
-        onMouseMove={(e) => (e.movementX || e.movementY) && !on && latest.current.onSelect(i)}
+        onMouseMove={(e) => (e.movementX || e.movementY) && !on && latest.current.onSelect(row)}
       >
-        <button className="r" onClick={() => latest.current.onOpen(row)} onFocus={() => latest.current.onSelect(i)} data-unread={row.unread}>
+        <button className="r" onClick={() => latest.current.onOpen(row)} onFocus={() => latest.current.onSelect(row)} data-unread={row.unread}>
           <span className="cut sender">
             {row.sender}
             {row.count > 1 && <span className="count"> {row.count}</span>}
           </span>
           <span className="cut what"><span className="subject">{row.subject}</span><span className="snippet">{row.snippet}</span></span>
+          {[...(row.later ? [backOn(row.later)] : row.back ? ['Back from Later'] : []), ...(row.starred ? ['Starred'] : []), ...tags].slice(0, 3).map((t) => <span key={t} className="cut tag">{t}</span>)}
           <span className="when">{shortDate(row.date)}</span>
           {row.unread && <span className="hidden">Unread</span>}
         </button>
-        <button className="act" tabIndex={-1} onClick={() => latest.current.onArchive(row)}>Archive <span className="key">E</span></button>
+        <Acts row={row} latest={latest} />
       </div>
     );
   },
   // Every load makes new row objects, so compare what they say.
-  (a, b) => a.i === b.i && a.on === b.on && (Object.keys(a.row) as (keyof Row)[]).every((k) => a.row[k] === b.row[k]),
+  (a, b) => a.on === b.on && JSON.stringify([a.row, a.tags]) === JSON.stringify([b.row, b.tags]),
 );
 
 /** The end of the list. Coming close to it brings in older mail. */

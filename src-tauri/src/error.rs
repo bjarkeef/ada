@@ -19,6 +19,9 @@ pub enum Error {
     /// Google answered with this status. Kept apart so callers can treat 404 as "gone".
     #[error("Google answered with an error ({0}).")]
     Status(u16),
+    /// Something about Claude.
+    #[error("{0}")]
+    Ai(String),
     /// Something about fetching or installing a new version of Ada.
     #[error("{0}")]
     Update(String),
@@ -33,6 +36,7 @@ impl Error {
             Error::Cancelled => "cancelled",
             Error::Offline => "offline",
             Error::Google(_) | Error::Status(_) | Error::Busy => "google",
+            Error::Ai(_) => "ai",
             Error::Update(_) => "update",
             Error::Internal(_) => "internal",
         }

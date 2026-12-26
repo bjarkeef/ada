@@ -11,6 +11,30 @@ export type Row = {
   unread: boolean;
   count: number;
   inInbox: boolean;
+  starred: boolean;
+  /** The ids of its Gmail labels. */
+  labels: string[];
+  /** When it comes back, while it is put off. */
+  later: number | null;
+  /** When it came back, if it was put off. */
+  back: number | null;
+  /** How Ada sorted it. The line can be empty. */
+  sorted: { kind: string; line: string } | null;
+};
+
+export type Label = { id: string; name: string };
+
+/** How Ada is set up, and what holds it up. */
+export type AdaState = {
+  sorts: boolean;
+  model: string;
+  /** Whether this computer has a Claude key. */
+  hasKey: boolean;
+  unsorted: number;
+  notSorted: string | null;
+  /** Whether Google Drive may be used to match your computers. */
+  matches: boolean;
+  notMatched: string | null;
 };
 
 /** `more` means Gmail has older ones that are not in the list yet. */
@@ -37,7 +61,7 @@ export type Message = {
 export type Conversation = { id: string; subject: string; unread: boolean; whole: boolean; messages: Message[] };
 export type Status = { email: string | null; hasKey: boolean };
 export type Key = { id: string; secret: string };
-export type Failure = { kind: 'signed-out' | 'cancelled' | 'offline' | 'google' | 'update' | 'internal'; message: string };
+export type Failure = { kind: 'signed-out' | 'cancelled' | 'offline' | 'google' | 'ai' | 'update' | 'internal'; message: string };
 
 /** Everything the screens need. The app talks to Gmail through Rust; sample mail lives in memory. */
 export interface Backend {
@@ -47,6 +71,9 @@ export interface Backend {
   cancelSignIn(): Promise<void>;
   signOut(): Promise<void>;
   inbox(): Promise<Rows>;
+  /** What is put off, soonest first. */
+  putOff(): Promise<Row[]>;
+  labels(): Promise<Label[]>;
   /** Brings in the next stretch of older inbox mail. */
   older(): Promise<void>;
   /** Mail on this computer. */
@@ -67,6 +94,20 @@ export interface Backend {
   heldUp(): Promise<boolean>;
   setArchived(id: string, archived: boolean): Promise<void>;
   markRead(id: string): Promise<void>;
+  setStarred(id: string, starred: boolean): Promise<void>;
+  setLabel(id: string, label: string, on: boolean): Promise<void>;
+  makeLabel(name: string): Promise<Label>;
+  /** Puts mail off until then. Null puts it back where it was. */
+  setLater(id: string, until: number | null): Promise<void>;
+  /** Puts it in the inbox as if it had arrived at `at`. */
+  bringBack(id: string, at: number): Promise<void>;
+  adaState(): Promise<AdaState>;
+  setSorting(on: boolean): Promise<void>;
+  setModel(model: string): Promise<void>;
+  /** Fails when Anthropic does not accept the key. An empty one removes it. */
+  setClaudeKey(key: string): Promise<void>;
+  /** Corrects how Ada sorted a mail. */
+  resort(id: string, kind: string): Promise<void>;
   onChange(run: () => void): () => void;
 }
 
@@ -79,6 +120,8 @@ export const gmail: Backend = {
   cancelSignIn: () => invoke('cancel_sign_in'),
   signOut: () => invoke('sign_out'),
   inbox: () => invoke('inbox'),
+  putOff: () => invoke('put_off'),
+  labels: () => invoke('labels'),
   conversation: (id) => invoke('conversation', { id }),
   wholeConversation: (id) => invoke('whole_conversation', { id }),
   older: () => invoke('older'),
@@ -91,6 +134,16 @@ export const gmail: Backend = {
   heldUp: () => invoke('held_up'),
   setArchived: (id, archived) => invoke('set_archived', { id, archived }),
   markRead: (id) => invoke('mark_read', { id }),
+  setStarred: (id, starred) => invoke('set_starred', { id, starred }),
+  setLabel: (id, label, on) => invoke('set_label', { id, label, on }),
+  makeLabel: (name) => invoke('make_label', { name }),
+  setLater: (id, until) => invoke('set_later', { id, until }),
+  bringBack: (id, at) => invoke('bring_back', { id, at }),
+  adaState: () => invoke('ada_state'),
+  setSorting: (on) => invoke('set_sorting', { on }),
+  setModel: (model) => invoke('set_model', { model }),
+  setClaudeKey: (key) => invoke('set_claude_key', { key }),
+  resort: (id, kind) => invoke('resort', { id, kind }),
   onChange(run) {
     const stop = listen('mail-changed', run);
     return () => void stop.then((f) => f());

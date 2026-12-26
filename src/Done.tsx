@@ -29,19 +29,19 @@ const NIGHT = (
 );
 const SCENES = [{ sky: '#b99bb4', art: HILLS }, { sky: '#8fc0cf', art: SEA }, { sky: '#0f1b26', art: NIGHT }];
 
-export function Done({ cleared }: { cleared: number }) {
+export function Done({ title, text }: { title: string; text: string }) {
   const [at, setAt] = useState(() => Math.floor(Math.random() * SCENES.length));
   const { sky, art } = SCENES[at];
   return (
-    <section className="done" aria-label="Inbox is clear">
+    <section className="done" aria-label={title}>
       <button className="scene" aria-label="Show another picture" onClick={() => setAt((at + 1) % SCENES.length)} style={{ background: sky }}>
         <svg viewBox="0 0 828 300" preserveAspectRatio="xMidYMax slice" aria-hidden="true">{art}</svg>
       </button>
       <div className="line">
         <AdaFace size={64} mood="happy" />
         <div>
-          <h1>Your inbox is clear</h1>
-          <p>{cleared ? `${cleared} archived since you opened Ada.` : 'Nothing is waiting for you.'}</p>
+          <h1>{title}</h1>
+          <p>{text}</p>
         </div>
       </div>
     </section>

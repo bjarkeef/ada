@@ -25,6 +25,9 @@ use url::Url;
 
 /// Read mail and change labels. Google has no narrower scope that allows archiving.
 const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+/// A hidden folder in the person's Drive that only Ada sees. Nothing else in Drive opens up with it.
+const DRIVE: &str = "https://www.googleapis.com/auth/drive.appdata";
+const SHARED: &str = "ada.json";
 /// Google allows each person 6,000 units a minute, and what it refuses counts too. Staying just under it means
 /// waiting a moment now and then instead of being refused over and over.
 const LIMIT: u32 = 5_300;
@@ -42,6 +45,7 @@ pub struct Endpoints {
     pub token: String,
     pub revoke: String,
     pub api: String,
+    pub drive: String,
 }
 
 impl Default for Endpoints {
@@ -51,6 +55,7 @@ impl Default for Endpoints {
             token: "https://oauth2.googleapis.com/token".into(),
             revoke: "https://oauth2.googleapis.com/revoke".into(),
             api: "https://gmail.googleapis.com/gmail/v1/users/me".into(),
+            drive: "https://www.googleapis.com".into(),
         }
     }
 }
@@ -64,6 +69,7 @@ impl Endpoints {
             token: format!("{base}/token"),
             revoke: format!("{base}/revoke"),
             api: format!("{base}/gmail"),
+            drive: base.into(),
         }
     }
 }
@@ -168,6 +174,35 @@ struct HistoryMessage {
     label_ids: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailLabel {
+    pub id: String,
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+struct LabelList {
+    #[serde(default)]
+    labels: Vec<GmailLabel>,
+}
+
+/// A file in the hidden folder. `md5_checksum` changes with its contents.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedFile {
+    pub id: String,
+    #[serde(default)]
+    pub md5_checksum: String,
+}
+
+#[derive(Deserialize)]
+struct SharedFiles {
+    files: Vec<SharedFile>,
+}
+
 pub struct Changes {
     /// Thread id, and whether it now has something in the inbox.
     pub threads: HashMap<String, bool>,
@@ -244,8 +279,8 @@ impl Google {
         sleep(wait).await;
     }
 
-    /// Runs the whole sign-in and returns the refresh token. `open` shows a page in the browser.
-    pub async fn sign_in(&self, client: &Client, open: impl FnOnce(&str) -> Result<()>) -> Result<String> {
+    /// Runs the whole sign-in and returns the refresh token, and whether the hidden folder may be used. `open` shows a page in the browser.
+    pub async fn sign_in(&self, client: &Client, open: impl FnOnce(&str) -> Result<()>) -> Result<(String, bool)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
         let (state, verifier) = (random(), random());
@@ -256,7 +291,7 @@ impl Google {
             .append_pair("client_id", &client.id)
             .append_pair("redirect_uri", &redirect)
             .append_pair("response_type", "code")
-            .append_pair("scope", SCOPE)
+            .append_pair("scope", &format!("{SCOPE} {DRIVE}"))
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state)
@@ -279,7 +314,8 @@ impl Google {
             ])
             .await?;
         // Google lets people untick single permissions.
-        if !reply.scope.split(' ').any(|s| s == SCOPE) {
+        let granted = |scope| reply.scope.split(' ').any(|s| s == scope);
+        if !granted(SCOPE) {
             return Err(Error::Google(
                 "Ada needs permission to read and archive your mail. Sign in again and leave the box ticked.".into(),
             ));
@@ -289,7 +325,7 @@ impl Google {
             .clone()
             .ok_or_else(|| Error::Google("Google did not return a lasting sign-in. Try again.".into()))?;
         self.remember(&reply).await;
-        Ok(refresh)
+        Ok((refresh, granted(DRIVE)))
     }
 
     async fn remember(&self, reply: &TokenReply) -> String {
@@ -392,23 +428,38 @@ impl Session<'_> {
         cost: u32,
         build: impl Fn(&reqwest::Client, &str) -> RequestBuilder,
     ) -> Result<T> {
+        let build = |http: &reqwest::Client| build(http, &self.google.at.api);
+        Ok(self.ask("Gmail", cost, build).await?.json().await?)
+    }
+
+    /// Drive has a limit of its own, which Ada never comes near.
+    async fn drive(&self, build: impl Fn(&reqwest::Client, &str) -> RequestBuilder) -> Result<reqwest::Response> {
+        let build = |http: &reqwest::Client| build(http, &self.google.at.drive);
+        self.ask("Google Drive", 0, build).await
+    }
+
+    async fn ask(
+        &self,
+        name: &str,
+        cost: u32,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let mut renewed = false;
         let mut wait = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
         for attempt in 0.. {
-            while let Err(wait) = self.google.spend(cost, self.limit, Instant::now()) {
+            while cost > 0
+                && let Err(wait) = self.google.spend(cost, self.limit, Instant::now())
+            {
                 if !self.waits {
                     return Err(Error::Busy);
                 }
                 self.google.hold(wait).await;
             }
             let token = self.google.access(self.client, self.secrets).await?;
-            let r = build(&self.google.http, &self.google.at.api)
-                .bearer_auth(token)
-                .send()
-                .await?;
+            let r = build(&self.google.http).bearer_auth(token).send().await?;
             let status = r.status();
             if status.is_success() {
-                return Ok(r.json().await?);
+                return Ok(r);
             }
             if status == StatusCode::UNAUTHORIZED {
                 if renewed {
@@ -422,10 +473,9 @@ impl Session<'_> {
             if status == StatusCode::FORBIDDEN
                 && (body.contains("accessNotConfigured") || body.contains("SERVICE_DISABLED"))
             {
-                return Err(Error::Google(
-                    "The Gmail API is not turned on for your Google key yet. Turn it on, wait a minute and try again."
-                        .into(),
-                ));
+                return Err(Error::Google(format!(
+                    "The {name} API is not turned on for your Google key yet. Turn it on, wait a minute and try again."
+                )));
             }
             // Google also reports its speed limit as 403. Another computer can have used it up. All tries together last
             // longer than the minute it covers.
@@ -538,6 +588,74 @@ impl Session<'_> {
             })
             .await?;
         Ok(())
+    }
+
+    /// Stars one message, the way Gmail's own star does. A whole conversation would get a star on every message.
+    pub async fn star(&self, message: &str) -> Result<()> {
+        let body = serde_json::json!({"addLabelIds": ["STARRED"]});
+        let _: serde_json::Value = self
+            .call(5, |http, api| {
+                http.post(format!("{api}/messages/{message}/modify")).json(&body)
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The labels the person made.
+    pub async fn labels(&self) -> Result<Vec<GmailLabel>> {
+        let list: LabelList = self.call(1, |http, api| http.get(format!("{api}/labels"))).await?;
+        Ok(list.labels.into_iter().filter(|l| l.kind == "user").collect())
+    }
+
+    pub async fn make_label(&self, name: &str) -> Result<GmailLabel> {
+        let body = serde_json::json!({ "name": name });
+        self.call(5, |http, api| http.post(format!("{api}/labels")).json(&body))
+            .await
+    }
+
+    /// What Ada keeps in the hidden folder. There can be two files when two computers started at the same moment.
+    pub async fn shared_files(&self) -> Result<Vec<SharedFile>> {
+        let list = self
+            .drive(|http, drive| {
+                http.get(format!("{drive}/drive/v3/files")).query(&[
+                    ("spaces", "appDataFolder"),
+                    ("q", &format!("name = '{SHARED}'")),
+                    ("orderBy", "createdTime"),
+                    ("fields", "files(id,md5Checksum)"),
+                ])
+            })
+            .await?;
+        Ok(list.json::<SharedFiles>().await?.files)
+    }
+
+    pub async fn read_shared(&self, id: &str) -> Result<String> {
+        let file = self
+            .drive(|http, drive| {
+                http.get(format!("{drive}/drive/v3/files/{id}"))
+                    .query(&[("alt", "media")])
+            })
+            .await?;
+        Ok(file.text().await?)
+    }
+
+    pub async fn make_shared(&self) -> Result<SharedFile> {
+        let body = serde_json::json!({"name": SHARED, "parents": ["appDataFolder"], "mimeType": "application/json"});
+        let made = self
+            .drive(|http, drive| http.post(format!("{drive}/drive/v3/files")).json(&body))
+            .await?;
+        Ok(made.json().await?)
+    }
+
+    pub async fn write_shared(&self, id: &str, text: &str) -> Result<SharedFile> {
+        let written = self
+            .drive(|http, drive| {
+                http.patch(format!("{drive}/upload/drive/v3/files/{id}"))
+                    .query(&[("uploadType", "media"), ("fields", "id,md5Checksum")])
+                    .header("content-type", "application/json")
+                    .body(text.to_string())
+            })
+            .await?;
+        Ok(written.json().await?)
     }
 
     /// What changed since `from`. `Error::Status(404)` means Gmail no longer remembers that far back.

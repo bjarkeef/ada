@@ -1,4 +1,4 @@
-import type { Backend, Conversation, Message, Row } from './backend';
+import type { AdaState, Backend, Conversation, Label, Message, Row } from './backend';
 
 const HOUR = 3_600_000;
 const ME = 'you@example.com';
@@ -46,6 +46,18 @@ const THREADS: [id: string, subject: string, unread: boolean, mails: Mail[]][] =
   ['backup', 'Backup finished', false, [['Harbour Hosting', 'status@harbourhosting.example', 55, 'The weekly backup of norhavn.example finished without errors.']]],
 ];
 
+/** How the sample mail is sorted. */
+const SORTED: Record<string, [kind: string, line: string]> = {
+  launch: ['reply', 'Sofie asks to move the launch to Monday the 18th'],
+  booking: ['reply', 'Henrik wants a price for a booking page'],
+  photos: ['reply', 'Sofie wants the dark roast first in the list'],
+  february: ['lead', 'Marta needs a developer for three weeks in February'],
+  invoice: ['overdue', 'Invoice 1042 to Jonas is still unpaid'],
+  forms: ['newsletter', 'Three small changes to a checkout'],
+  hosting: ['receipt', 'Harbour Hosting was paid €24.00'],
+  backup: ['notice', 'The weekly backup finished'],
+};
+
 const OLD: [who: string, email: string, subject: string, text: string, file?: string][] = [
   ['Jonas Vib', 'jonas@tiderentals.example', 'Invoice', 'Here is my invoice for last month. Thank you for the work.\n\nJonas', 'invoice.pdf'],
   ['Sofie Krag', 'sofie@norhavn.example', 'Texts for the shop', 'I have rewritten the texts for three of the coffees. Can you put them in this week?', 'coffee texts.docx'],
@@ -81,6 +93,13 @@ const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 export function sampleBackend(): Backend {
   const now = Date.now();
   const archived = new Set<string>();
+  const later = new Map<string, number>();
+  const back = new Map<string, number>();
+  const starred = new Set(['february']);
+  const labels: Label[] = [{ id: 'Label_1', name: 'Norhavn' }, { id: 'Label_2', name: 'Paperwork' }];
+  const labelled = new Map([['launch', ['Label_1']], ['photos', ['Label_1']], ['invoice', ['Label_2']]]);
+  const sorted = new Map(Object.entries(SORTED).map(([id, [kind, line]]) => [id, { kind, line }]));
+  const ada: AdaState = { sorts: true, model: '', hasKey: false, unsorted: 0, notSorted: null, matches: false, notMatched: null };
   const unread = new Set(THREADS.filter((t) => t[2]).map((t) => t[0]));
   const threads = new Map<string, Saved>(
     THREADS.map(([id, subject, , mails]) => [
@@ -122,16 +141,30 @@ export function sampleBackend(): Backend {
       date: last.date,
       unread: unread.has(t.id),
       count: t.messages.length,
-      inInbox: !archived.has(t.id),
+      inInbox: !archived.has(t.id) && !later.has(t.id),
+      starred: starred.has(t.id),
+      labels: labelled.get(t.id) ?? [],
+      later: later.get(t.id) ?? null,
+      back: back.get(t.id) ?? null,
+      sorted: (ada.sorts && sorted.get(t.id)) || null,
     };
   };
   const newest = (list: Saved[]) => list.map(row).sort((a, b) => b.date - a.date);
+  const arrived = (r: Row) => Math.max(r.date, r.back ?? 0);
+  const wake = () => {
+    for (const [id, until] of later) {
+      if (until > Date.now()) continue;
+      later.delete(id);
+      back.set(id, until);
+    }
+  };
   const find = (typed: string, list: Saved[]) => {
     const words = typed.toLowerCase().split(/\s+/).filter(Boolean);
     return newest(list.filter((t) => {
       const text = JSON.stringify([t.subject, t.messages.map((m) => [m.fromName, m.fromEmail, m.text, m.files.map((f) => f.name)])]).toLowerCase();
       return words.every((w) =>
         w.startsWith('from:') ? t.messages.some((m) => `${m.fromName} ${m.fromEmail}`.toLowerCase().includes(w.slice(5)))
+          : w === 'is:starred' ? starred.has(t.id)
           : w === 'has:attachment' ? t.messages.some((m) => m.files.length)
             : text.includes(w));
     }));
@@ -146,12 +179,14 @@ export function sampleBackend(): Backend {
     signIn: async () => {},
     cancelSignIn: async () => {},
     signOut: async () => {},
-    sync: async () => {},
+    sync: async () => wake(),
     heldUp: async () => false,
     inbox: async () => ({
-      rows: newest([...threads.values()].slice(0, reached).filter((t) => !archived.has(t.id))),
+      rows: newest([...threads.values()].slice(0, reached)).filter((r) => r.inInbox).sort((a, b) => arrived(b) - arrived(a)),
       more: reached < threads.size,
     }),
+    putOff: async () => newest([...threads.values()].filter((t) => later.has(t.id))).sort((a, b) => a.later! - b.later!),
+    labels: async () => [...labels],
     older: async () => {
       await pause(500);
       reached = Math.min(threads.size, reached + 24);
@@ -169,7 +204,37 @@ export function sampleBackend(): Backend {
     showFile: async () => {},
     conversation: read,
     wholeConversation: read,
-    setArchived: async (id, on) => void (on ? archived.add(id) : archived.delete(id)),
+    setArchived: async (id, on) => {
+      later.delete(id);
+      if (on) archived.add(id);
+      else archived.delete(id);
+    },
+    setStarred: async (id, on) => void (on ? starred.add(id) : starred.delete(id)),
+    setLabel: async (id, label, on) => {
+      const rest = (labelled.get(id) ?? []).filter((l) => l !== label);
+      labelled.set(id, on ? [...rest, label] : rest);
+    },
+    makeLabel: async (name) => {
+      const label = { id: `Label_${labels.length + 1}`, name };
+      labels.push(label);
+      return label;
+    },
+    setLater: async (id, until) => {
+      back.delete(id);
+      archived.delete(id);
+      if (until) later.set(id, until);
+      else later.delete(id);
+    },
+    bringBack: async (id, at) => {
+      later.delete(id);
+      archived.delete(id);
+      back.set(id, at);
+    },
+    adaState: async () => ({ ...ada }),
+    setSorting: async (on) => void (ada.sorts = on),
+    setModel: async () => {},
+    setClaudeKey: async () => {},
+    resort: async (id, kind) => void sorted.set(id, { kind, line: sorted.get(id)?.line ?? '' }),
     markRead: async (id) => void unread.delete(id),
     onChange: () => () => {},
   };

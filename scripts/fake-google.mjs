@@ -1,10 +1,13 @@
-// Stands in for Google while developing, so Ada can be run without an account.
+// Stands in for Google, and for the AI that sorts mail, while developing, so Ada can be run without an account.
 //   node scripts/fake-google.mjs
 //   ADA_FAKE_GOOGLE=http://127.0.0.1:8787 npm run app
 // Any client ID and secret work. The mail is invented.
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 
 const PORT = 8787;
+/** NO_DRIVE=1 acts like someone who did not allow Google Drive. */
+const { NO_DRIVE } = process.env;
 const ME = 'you@example.com';
 const now = Date.now();
 const b64 = (s) => Buffer.from(s).toString('base64url');
@@ -68,13 +71,25 @@ withFiles.payload = {
   ],
 };
 threads.set('files', { id: 'files', messages: [withFiles] });
+const labels = [{ id: 'INBOX', name: 'INBOX', type: 'system' }, { id: 'Label_1', name: 'Norhavn', type: 'user' }, { id: 'Label_2', name: 'Paperwork', type: 'user' }];
+threads.get('t0').messages.forEach((m) => m.labelIds.push('Label_1'));
+threads.get('t2').messages.at(-1).labelIds.push('STARRED');
+
+/** The hidden folder in Google Drive, by file ID. */
+const drive = new Map();
+const about = ([id, text]) => ({ id, md5Checksum: createHash('md5').update(text).digest('hex') });
+
+/** Sorts by the words in the subject. Any key works except "wrong". */
+const KINDS = { launch: 'reply', booking: 'reply', developer: 'lead', invoice: 'overdue', proposal: 'task', photos: 'newsletter', new: 'notice', price: 'receipt' };
+const sorted = (subject) => ({ kind: KINDS[Object.keys(KINDS).find((k) => subject.toLowerCase().includes(k))] ?? 'other', line: `This is about “${subject}”` });
+
 const newest = (t) => Number(t.messages.at(-1).internalDate);
 const text = (t) => JSON.stringify(t.messages.map((m) => [m.payload.headers, m.snippet])).toLowerCase();
 
 // Google's limit: 6,000 units a minute, refused calls included.
 const used = [];
 const cost = (path, format) =>
-  /attachments/.test(path) ? 20 : /messages\//.test(path) ? (format === 'full' ? 60 : 20) : /messages$/.test(path) ? 5 : /modify|threads$/.test(path) ? 10 : /threads\//.test(path) ? (format === 'full' ? 120 : 40) : 2;
+  /attachments/.test(path) ? 20 : /messages\/\w+\/modify/.test(path) ? 5 : /messages\//.test(path) ? (format === 'full' ? 60 : 20) : /messages$/.test(path) ? 5 : /modify|threads$/.test(path) ? 10 : /threads\//.test(path) ? (format === 'full' ? 120 : 40) : 2;
 
 createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
@@ -104,9 +119,31 @@ createServer(async (req, res) => {
     return send({});
   }
   if (url.pathname === '/token')
-    return send({ access_token: 'access', refresh_token: 'refresh', expires_in: 3599, scope: 'https://www.googleapis.com/auth/gmail.modify' });
+    return send({ access_token: 'access', refresh_token: 'refresh', expires_in: 3599, scope: `https://www.googleapis.com/auth/gmail.modify${NO_DRIVE ? '' : ' https://www.googleapis.com/auth/drive.appdata'}` });
   if (url.pathname === '/revoke') return send({});
   await new Promise((done) => setTimeout(done, 120));
+  if (url.pathname.startsWith('/v1/')) {
+    if (req.headers.authorization === 'Bearer wrong') return send({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }, 401);
+    if (url.pathname.startsWith('/v1/models/')) {
+      const id = url.pathname.split('/').at(-1);
+      return send({ type: 'model', id, display_name: id, created_at: '2026-01-01T00:00:00Z' });
+    }
+    const { model, messages } = JSON.parse(body);
+    await new Promise((done) => setTimeout(done, 1500));
+    const asked = messages[0].content;
+    const mail = JSON.parse(typeof asked === 'string' ? asked : asked[0].text);
+    return send({
+      id: 'msg_1', type: 'message', role: 'assistant', model, stop_reason: 'end_turn', stop_sequence: null,
+      content: [{ type: 'text', text: JSON.stringify(sorted(mail.subject)) }], usage: { input_tokens: 900, output_tokens: 40 },
+    });
+  }
+  const shared = url.pathname.match(/\/drive\/v3\/files(?:\/(\w+))?$/);
+  if (shared) {
+    if (req.method === 'POST') drive.set(`file${drive.size}`, '');
+    if (req.method === 'PATCH') drive.set(shared[1], body);
+    if (req.method === 'POST' || req.method === 'PATCH') return send(about([...drive].findLast(([id]) => !shared[1] || id === shared[1])));
+    return shared[1] ? res.end(drive.get(shared[1])) : send({ files: [...drive].map(about) });
+  }
   while (used[0]?.at < Date.now() - 60_000) used.shift();
   used.push({ at: Date.now(), units: cost(url.pathname, url.searchParams.get('format')) });
   if (used.reduce((sum, u) => sum + u.units, 0) > 6000) {
@@ -114,6 +151,11 @@ createServer(async (req, res) => {
     return send({ error: { code: 403, message: 'User Rate Limit Exceeded', errors: [{ reason: 'userRateLimitExceeded' }] } }, 403);
   }
   if (url.pathname === '/gmail/profile') return send({ emailAddress: ME, historyId: String(history) });
+  if (url.pathname === '/gmail/labels') {
+    if (req.method === 'GET') return send({ labels });
+    labels.push({ id: `Label_${labels.length}`, name: JSON.parse(body).name, type: 'user' });
+    return send(labels.at(-1));
+  }
   if (url.pathname === '/gmail/history') {
     const from = Number(url.searchParams.get('startHistoryId'));
     return send({ historyId: String(history), history: changes.filter((c) => c.at > from).map((c) => {
@@ -126,7 +168,7 @@ createServer(async (req, res) => {
     const to = from + Number(url.searchParams.get('maxResults'));
     const words = url.searchParams.get('q')?.toLowerCase().split(/\s+/);
     const all = [...threads.values()]
-      .filter((t) => (words ? words.every((w) => text(t).includes(w.replace('from:', ''))) : t.messages.some((m) => m.labelIds.includes('INBOX'))))
+      .filter((t) => (words ? words.every((w) => (w === 'is:starred' ? t.messages.some((m) => m.labelIds.includes('STARRED')) : text(t).includes(w.replace('from:', '')))) : t.messages.some((m) => m.labelIds.includes('INBOX'))))
       .sort((a, b) => newest(b) - newest(a));
     return send({ threads: all.slice(from, to).map(({ id }) => ({ id })), ...(to < all.length ? { nextPageToken: String(to) } : {}) });
   }
@@ -145,12 +187,24 @@ createServer(async (req, res) => {
     return send(url.searchParams.get('format') === 'metadata' ? { ...m, payload: { mimeType: m.payload.mimeType, headers: m.payload.headers } } : m);
   }
 
+  const change = (messages) => {
+    const { addLabelIds = [], removeLabelIds = [] } = JSON.parse(body);
+    for (const m of messages) m.labelIds = [...new Set([...m.labelIds, ...addLabelIds])].filter((l) => !removeLabelIds.includes(l));
+  };
+  const one = url.pathname.match(/^\/gmail\/messages\/(\w+)\/modify$/)?.[1];
+  if (one) {
+    const t = [...threads.values()].find((x) => x.messages.some((m) => m.id === one));
+    if (!t) return send({}, 404);
+    change(t.messages.filter((m) => m.id === one));
+    changes.push({ at: ++history, id: t.id });
+    return send({ id: one });
+  }
+
   const [, id, action] = url.pathname.match(/^\/gmail\/threads\/(\w+)(\/modify)?$/) ?? [];
   const thread = threads.get(id);
   if (!thread) return send({}, 404);
   if (action) {
-    const { addLabelIds = [], removeLabelIds = [] } = JSON.parse(body);
-    for (const m of thread.messages) m.labelIds = [...new Set([...m.labelIds, ...addLabelIds])].filter((l) => !removeLabelIds.includes(l));
+    change(thread.messages);
     changes.push({ at: ++history, id });
   }
   if (url.searchParams.get('format') === 'metadata')

@@ -77,7 +77,7 @@ it('splits plain quotes', () => {
 });
 
 it('joins search results', () => {
-  const row = (id: string, date: number) => ({ id, date, sender: '', subject: '', snippet: '', unread: false, count: 1, inInbox: true });
+  const row = (id: string, date: number) => ({ id, date, sender: '', subject: '', snippet: '', unread: false, count: 1, inInbox: true, starred: false, labels: [], later: null, back: null, sorted: null });
   expect(merge([row('a', 1), row('b', 3)], [row('b', 3), row('c', 2)]).map((r) => r.id)).toEqual(['b', 'c', 'a']);
 });
 

@@ -1,4 +1,5 @@
 mod account;
+mod ai;
 mod error;
 mod files;
 mod google;
@@ -7,13 +8,14 @@ mod secrets;
 mod store;
 mod updates;
 
-use account::{Account, Status};
+use account::{Account, AdaState, Status};
+use ai::Ai;
 use error::{Error, Result};
 use google::{Endpoints, Google};
 use secrets::Secrets;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
-use store::{Conversation, Row, Rows, Store};
+use store::{Conversation, Label, Row, Rows, Store};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use updates::Updates;
@@ -58,6 +60,16 @@ async fn sign_out(ada: Ada<'_>) -> Result<()> {
 #[tauri::command]
 async fn inbox(ada: Ada<'_>) -> Result<Rows> {
     ada.store.inbox()
+}
+
+#[tauri::command]
+async fn put_off(ada: Ada<'_>) -> Result<Vec<Row>> {
+    ada.store.put_off()
+}
+
+#[tauri::command]
+async fn labels(ada: Ada<'_>) -> Result<Vec<Label>> {
+    ada.store.labels()
 }
 
 #[tauri::command]
@@ -119,13 +131,22 @@ fn show_file(app: AppHandle, ada: Ada, message: String, part: String) -> Result<
 
 #[tauri::command]
 async fn sync(app: AppHandle, ada: Ada<'_>) -> Result<()> {
+    let window = app.clone();
     let news = move || {
-        let _ = app.emit("mail-changed", ());
+        let _ = window.emit("mail-changed", ());
     };
     ada.sync(&news).await?;
     let ada = Arc::clone(&ada);
     // If this ends early, such as offline, the next sync starts it again.
-    tauri::async_runtime::spawn(async move { ada.fill(news).await });
+    sort_soon(&app, &ada);
+    tauri::async_runtime::spawn(async move {
+        ada.fill(|| {
+            news();
+            let (ada, news) = (Arc::clone(&ada), news.clone());
+            tauri::async_runtime::spawn(async move { ada.sort_more(news).await });
+        })
+        .await
+    });
     Ok(())
 }
 
@@ -135,22 +156,109 @@ fn held_up(ada: Ada) -> bool {
     ada.is_held_up()
 }
 
-fn change(ada: &Ada, id: &str, label: &str, on: bool) -> Result<()> {
-    ada.store.set_label(id, label, on)?;
+/// Sorts in the background. What goes wrong shows in `ada_state`, and the next sync tries again.
+fn sort_soon(app: &AppHandle, ada: &Arc<Account>) {
+    let (app, ada) = (app.clone(), Arc::clone(ada));
+    tauri::async_runtime::spawn(async move {
+        ada.sort(|| {
+            let _ = app.emit("mail-changed", ());
+        })
+        .await
+    });
+}
+
+/// Tells Google in the background. If this fails the change stays queued, and the next sync sends it.
+fn send_soon(ada: &Ada) {
     let ada = Arc::clone(ada);
-    // If this fails the change stays queued, and the next sync sends it.
     tauri::async_runtime::spawn(async move { ada.flush().await });
-    Ok(())
 }
 
 #[tauri::command]
 async fn set_archived(ada: Ada<'_>, id: String, archived: bool) -> Result<()> {
-    change(&ada, &id, "INBOX", !archived)
+    ada.store.set_label(&id, "INBOX", !archived)?;
+    send_soon(&ada);
+    Ok(())
 }
 
 #[tauri::command]
 async fn mark_read(ada: Ada<'_>, id: String) -> Result<()> {
-    change(&ada, &id, "UNREAD", false)
+    ada.store.set_label(&id, "UNREAD", false)?;
+    send_soon(&ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_starred(ada: Ada<'_>, id: String, starred: bool) -> Result<()> {
+    ada.store.set_label(&id, "STARRED", starred)?;
+    send_soon(&ada);
+    Ok(())
+}
+
+/// Adds or removes one of the person's own labels.
+#[tauri::command]
+async fn set_label(ada: Ada<'_>, id: String, label: String, on: bool) -> Result<()> {
+    if !ada.store.labels()?.iter().any(|l| l.id == label) {
+        return Err(Error::Internal("that label is gone.".into()));
+    }
+    ada.store.set_label(&id, &label, on)?;
+    send_soon(&ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn make_label(ada: Ada<'_>, name: String) -> Result<Label> {
+    ada.make_label(&name).await
+}
+
+/// Puts mail off until then. Without a time it goes back where it was.
+#[tauri::command]
+async fn set_later(ada: Ada<'_>, id: String, until: Option<i64>) -> Result<()> {
+    ada.store.set_later(&id, until)?;
+    send_soon(&ada);
+    Ok(())
+}
+
+/// Puts it in the inbox as if it had arrived at `at`, or now.
+#[tauri::command]
+async fn bring_back(ada: Ada<'_>, id: String, at: Option<i64>) -> Result<()> {
+    ada.store.bring_back(&id, at.unwrap_or_else(store::now))?;
+    send_soon(&ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn ada_state(ada: Ada<'_>) -> Result<AdaState> {
+    ada.ada()
+}
+
+#[tauri::command]
+async fn set_sorting(app: AppHandle, ada: Ada<'_>, on: bool) -> Result<()> {
+    ada.set_sorting(on)?;
+    sort_soon(&app, &ada);
+    send_soon(&ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_model(app: AppHandle, ada: Ada<'_>, model: String) -> Result<()> {
+    ada.set_model(&model)?;
+    sort_soon(&app, &ada);
+    send_soon(&ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_claude_key(app: AppHandle, ada: Ada<'_>, key: String) -> Result<()> {
+    ada.set_claude_key(&key).await?;
+    sort_soon(&app, &ada);
+    Ok(())
+}
+
+#[tauri::command]
+async fn resort(ada: Ada<'_>, id: String, kind: String) -> Result<()> {
+    ada.store.resort(&id, &kind)?;
+    send_soon(&ada);
+    Ok(())
 }
 
 #[tauri::command]
@@ -164,12 +272,16 @@ async fn install_update(app: AppHandle, updates: State<'_, Updates>) -> Result<(
 }
 
 /// Debug builds can talk to a stand-in for Google, with secrets kept in memory. Release builds cannot.
-fn outside_world() -> (Endpoints, Secrets) {
+fn outside_world() -> (Endpoints, Secrets, Ai) {
     #[cfg(debug_assertions)]
     if let Ok(base) = std::env::var("ADA_FAKE_GOOGLE") {
-        return (Endpoints::local(&base), Secrets::Memory(Arc::default()));
+        return (
+            Endpoints::local(&base),
+            Secrets::Memory(Arc::default()),
+            Ai { base: Some(base) },
+        );
     }
-    (Endpoints::default(), Secrets::System)
+    (Endpoints::default(), Secrets::System, Ai::default())
 }
 
 pub fn run() {
@@ -186,11 +298,12 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let (at, secrets) = outside_world();
+            let (at, secrets, ai) = outside_world();
             let account = Arc::new(Account::new(
                 Store::open(&dir.join("mail.db"))?,
                 Google::new(at),
                 secrets,
+                ai,
             ));
             app.manage(account);
             Ok(())
@@ -201,6 +314,8 @@ pub fn run() {
             cancel_sign_in,
             sign_out,
             inbox,
+            put_off,
+            labels,
             conversation,
             whole_conversation,
             older,
@@ -213,6 +328,16 @@ pub fn run() {
             held_up,
             set_archived,
             mark_read,
+            set_starred,
+            set_label,
+            make_label,
+            set_later,
+            bring_back,
+            ada_state,
+            set_sorting,
+            set_model,
+            set_claude_key,
+            resort,
             look_for_update,
             install_update
         ])
