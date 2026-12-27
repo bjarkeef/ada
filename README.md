@@ -23,7 +23,7 @@ If you connected before version 0.4.0, turn on the [Google Drive API](https://co
 Switch on **Sort new mail** in Settings and choose what does it:
 
 - **Claude**, with a [Claude key](https://platform.claude.com/settings/keys). It is billed by Anthropic, apart from any subscription.
-- **Ollama**, on your own computer. Install [Ollama](https://ollama.com/download), fetch a model and pick it in Settings. A good first one is `ollama pull gemma4:e4b`, or `gemma4:12b` for a graphics card with 16 GB. On an RTX 5080 they sorted 61 and 60 of 64 invented mails in English and Danish right, in less than half a second each. `gemma4:e4b` put one mail that needed an answer among those that need nothing, and `gemma4:12b` none. Your own mail will differ, so look through the groups before you archive them. Ada leaves out models that run on Ollama's servers.
+- **Ollama**, on your own computer. Install [Ollama](https://ollama.com/download), fetch a model and pick it in Settings. A good first one is `ollama pull gemma4:e4b`, or `gemma4:12b` for a graphics card with 16 GB. On an RTX 5080 they gave 102 and 100 of 108 invented mails in English and Danish the right label, in about a third of a second each or less, and hid none that needed an answer or an action. Your own mail will differ, so look through the groups before you archive them. Ada leaves out models that run on Ollama's servers.
 
 Your computers share this choice, but each has its own key or model. One that has neither leaves the sorting to the others. Ada puts what needs you in Today, with one line about each mail, and the rest in groups you can archive at once. If a mail is sorted wrongly, search for **Move to Needs you** or **Move out of Needs you** with Ctrl K.
 

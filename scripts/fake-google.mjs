@@ -80,7 +80,7 @@ const drive = new Map();
 const about = ([id, text]) => ({ id, md5Checksum: createHash('md5').update(text).digest('hex') });
 
 /** Sorts by the words in the subject. Any key works except "wrong". */
-const KINDS = { launch: 'reply', booking: 'reply', developer: 'lead', invoice: 'overdue', proposal: 'task', photos: 'newsletter', new: 'notice', price: 'receipt' };
+const KINDS = { launch: 'reply', booking: 'reply', developer: 'customer', invoice: 'overdue', proposal: 'task', photos: 'newsletter', new: 'notice', price: 'receipt' };
 const sorted = (subject) => ({ kind: KINDS[Object.keys(KINDS).find((k) => subject.toLowerCase().includes(k))] ?? 'other', line: `This is about “${subject}”` });
 
 const newest = (t) => Number(t.messages.at(-1).internalDate);

@@ -22,9 +22,11 @@ pub const MODEL: &str = "claude-opus-5-6";
 const LONGEST: usize = 6_000;
 /// For a mail the model would not sort. It counts as something for the person, so that nothing is hidden.
 const UNCLEAR: &str = "unclear";
-const KINDS: [&str; 8] = [
+/// What a model picks from. It says "customer" where Ada says "lead", because models take "lead" for anyone new.
+const KINDS: [&str; 9] = [
     "reply",
-    "lead",
+    "customer",
+    "contact",
     "overdue",
     "task",
     "receipt",
@@ -42,7 +44,9 @@ JSON. Answer with its kind and one line.
 Kinds that need the person:
 - reply: someone waits for an answer from them or for something they should send, even if that is only a small part of \
 the mail.
-- lead: someone new asks about working with them or buying from them.
+- customer: someone new wants to hire them or buy from them, or asks for a price or an offer.
+- contact: someone new waits for an answer about anything else, such as a fault on their site, a question or an \
+invitation.
 - overdue: a payment, a return or a deadline that concerns them has passed.
 - task: they have to do something other than answer, such as sign, pay, renew, report, confirm or change a setting. \
 This is often an automatic message. A coming deadline counts, however far off it is and however calmly it is told.
@@ -52,7 +56,7 @@ Kinds that do not:
 - newsletter: a newsletter, a digest or marketing, such as a sale or a discount for coming back.
 - notice: an automatic message that asks for nothing, such as a finished backup or a delivery on its way.
 - other: anything else that needs nothing, such as a thank you, a person who says no answer is needed, or a stranger \
-who wants to sell them something or get something from them, such as a call or a link on their site.
+who offers a service to them or wants to promote something, such as with a call, a meeting or a link on their site.
 
 Read the whole mail before you choose. Ask yourself if someone would be left waiting, or if something would go wrong, \
 should the person never see it. If so, or if you are unsure, choose a kind that needs the person. A cold sales mail \
@@ -125,7 +129,11 @@ pub fn verdict(answer: Option<&str>) -> Verdict {
             line: String::new(),
         },
         |a| Verdict {
-            kind: a.kind,
+            kind: match a.kind.as_str() {
+                "customer" => "lead".into(),
+                "contact" => "reply".into(),
+                _ => a.kind,
+            },
             line: a.line.trim().chars().take(LINE).collect(),
         },
     )
@@ -194,5 +202,20 @@ impl Ai {
         let text = reply.text();
         let whole = matches!(reply.stop_reason, Some(BetaStopReason::EndTurn));
         Ok(verdict(whole.then_some(text.as_str())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stranger_is_only_a_lead_as_a_customer() {
+        let kind = |k: &str| verdict(Some(&json!({"kind": k, "line": "x"}).to_string())).kind;
+        assert_eq!(kind("customer"), "lead");
+        assert_eq!(kind("contact"), "reply");
+        assert_eq!(kind("task"), "task");
+        assert_eq!(kind("something"), UNCLEAR);
+        assert_eq!(verdict(None).kind, UNCLEAR);
     }
 }
