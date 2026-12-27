@@ -169,6 +169,11 @@ export function failure(e: unknown): Failure {
 }
 
 /** Opens a link in the person's own browser. Mail can only open web and mail addresses. */
+/** Makes the title bar match the screen on Windows. `dark` is null while Ada follows the system. */
+export function colorFrame(dark: boolean | null, canvas: string, edge: string) {
+  if (inApp) void invoke('color_frame', { dark, canvas, edge }).catch(() => {});
+}
+
 export function openLink(href: string) {
   if (!/^(https?|mailto):/i.test(href)) return;
   if (inApp) void openUrl(href).catch(() => {});

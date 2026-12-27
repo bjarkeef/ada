@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { colorFrame } from './backend';
 
 export type Choice = 'system' | 'dark' | 'light';
 export type Theme = { choice: Choice; dark: boolean; choose(c: Choice): void };
@@ -26,7 +27,9 @@ export function useTheme(): Theme {
   const dark = choice === 'system' ? systemDark : choice === 'dark';
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  }, [dark]);
+    const colors = getComputedStyle(document.documentElement);
+    colorFrame(choice === 'system' ? null : dark, colors.getPropertyValue('--canvas').trim(), colors.getPropertyValue('--hairline').trim());
+  }, [choice, dark]);
   return {
     choice,
     dark,

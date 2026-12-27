@@ -2,6 +2,8 @@ mod account;
 mod ai;
 mod error;
 mod files;
+#[cfg(windows)]
+mod frame;
 mod google;
 mod mail;
 mod ollama;
@@ -18,7 +20,7 @@ use secrets::Secrets;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 use store::{Conversation, Label, Row, Rows, Store};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, window::Color};
 use tauri_plugin_opener::OpenerExt;
 use updates::Updates;
 
@@ -28,6 +30,16 @@ type Ada<'a> = State<'a, Arc<Account>>;
 struct Key {
     id: String,
     secret: String,
+}
+
+/// Gives the Windows title bar and edge the colours of the screen. A Mac window is fine as it comes.
+/// `dark` is empty while Ada follows the system.
+#[tauri::command]
+fn color_frame(window: tauri::WebviewWindow, dark: Option<bool>, canvas: Color, edge: Color) {
+    #[cfg(windows)]
+    frame::color(&window, dark, canvas, edge);
+    #[cfg(not(windows))]
+    let _ = (window, dark, canvas, edge);
 }
 
 #[tauri::command]
@@ -333,9 +345,14 @@ pub fn run() {
                 ollama,
             ));
             app.manage(account);
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                frame::hide_title(&window);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            color_frame,
             status,
             sign_in,
             cancel_sign_in,
